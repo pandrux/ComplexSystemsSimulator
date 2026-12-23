@@ -106,7 +106,7 @@ export function Diagram({ runner, sim, onOpenDefinition }: DiagramProps) {
             </span>
           ))}
         </nav>
-        <span className="hint">Drag to rearrange. Select a block to see and change its values.</span>
+        <span className="hint">Drag to rearrange. Select a block to see and change its values. Dotted lines carry messages.</span>
       </div>
       <div className="diagram-scroll" ref={scrollRef}>
         <svg
@@ -128,7 +128,7 @@ export function Diagram({ runner, sim, onOpenDefinition }: DiagramProps) {
             const p = outputAnchor(a, e.from.port);
             const q = inputAnchor(b, e.to.port);
             const active = selected !== null && (e.from.node === selected || e.to.node === selected);
-            return <path key={i} d={edgePath(p, q, Math.max(a.y + a.h, b.y + b.h))} className={active ? 'edge active' : 'edge'} markerEnd="url(#arrow)" />;
+            return <path key={i} d={edgePath(p, q, Math.max(a.y + a.h, b.y + b.h))} className={`edge${e.message ? ' message' : ''}${active ? ' active' : ''}`} markerEnd="url(#arrow)" />;
           })}
           {graph.nodes.map((n) => {
             const p = place(n.id);
@@ -192,15 +192,16 @@ function BlockNode({ p, sim }: { p: Placed; sim: Simulation }) {
       <line className="node-rule" x1={0} x2={p.w} y1={HEADER_H - 2} y2={HEADER_H - 2} />
       {n.inputs.map((port, k) => (
         <g key={`i${port.name}`} transform={`translate(0,${HEADER_H + k * PORT_H + PORT_H / 2})`}>
-          <circle className={port.connected ? 'port connected' : 'port'} r={3.5} />
-          <text className="port-name" x={9} y={4}>{shorten(port.name, 12)}</text>
+          {port.message ? <rect className="port message" x={-4} y={-4} width={8} height={8} /> : <circle className={port.connected ? 'port connected' : 'port'} r={3.5} />}
+          <text className="port-name" x={9} y={4}>{shorten(port.name, port.message ? 16 : 12)}</text>
         </g>
       ))}
       {n.outputs.map((port, k) => (
         <g key={`o${port.name}`} transform={`translate(${p.w},${HEADER_H + k * PORT_H + PORT_H / 2})`}>
-          <circle className="port connected" r={3.5} />
+          {port.message ? <rect className="port message" x={-4} y={-4} width={8} height={8} /> : <circle className="port connected" r={3.5} />}
           <text className="port-name out" x={-9} y={4}>
-            {shorten(port.name, 10)} <tspan className="port-value">{formatValue(sim.read(port.slot))}</tspan>
+            {shorten(port.name, port.message ? 16 : 10)}
+            {!port.message && <tspan className="port-value"> {formatValue(sim.read(port.slot))}</tspan>}
           </text>
         </g>
       ))}
@@ -211,13 +212,13 @@ function BlockNode({ p, sim }: { p: Placed; sim: Simulation }) {
 function CompactNode({ p, sim }: { p: Placed; sim: Simulation }) {
   const n = p.node;
   const label = n.kind === 'expr' ? shorten(n.text ?? 'ƒ', 22) : n.id;
-  const value = n.outputs[0] ? formatValue(sim.read(n.outputs[0].slot)) : '';
+  const value = n.outputs[0] && !n.outputs[0].message ? formatValue(sim.read(n.outputs[0].slot)) : '';
   return (
     <>
       <rect className="node-box" width={p.w} height={p.h} rx={p.h / 2} />
       <text className={n.kind === 'expr' ? 'node-expr' : 'node-name'} x={p.w / 2} y={p.h / 2 + 4} textAnchor="middle">{label}</text>
       <text className="port-value below" x={p.w / 2} y={p.h + 13} textAnchor="middle">{value}</text>
-      <title>{n.kind === 'in' ? `System input ${n.id}` : n.kind === 'out' ? `System output ${n.id} = ${n.text ?? ''}` : n.text}</title>
+      <title>{n.type === 'inbox' || n.type === 'outbox' ? `System ${n.type} ${n.id}` : n.kind === 'in' ? `System input ${n.id}` : n.kind === 'out' ? `System output ${n.id} = ${n.text ?? ''}` : n.text}</title>
     </>
   );
 }
@@ -232,7 +233,10 @@ interface InspectorProps {
 
 function Inspector({ node, runner, sim, onOpenDefinition, onLookInside }: InspectorProps) {
   const tunables = sim.tunables.filter((t) => t.owner === node.path && !t.internal);
-  const kindLabel = { module: 'Module', system: 'System', in: 'System input', out: 'System output', expr: 'Expression' }[node.kind];
+  const kindLabel = node.type === 'inbox' ? 'System inbox' : node.type === 'outbox' ? 'System outbox'
+    : { module: 'Module', system: 'System', in: 'System input', out: 'System output', expr: 'Expression' }[node.kind];
+  const inboxes = node.inputs.filter((p) => p.message);
+  const outboxes = node.outputs.filter((p) => p.message);
   const signalId = (port: string) => (node.kind === 'module' || node.kind === 'system' ? `${node.path}.${port}` : node.path);
   return (
     <section className="inspector" aria-label={`Details of ${node.id}`}>
@@ -268,7 +272,7 @@ function Inspector({ node, runner, sim, onOpenDefinition, onLookInside }: Inspec
           <h4>Signals</h4>
           <table className="values">
             <tbody>
-              {node.inputs.filter((p) => p.connected || node.kind === 'out' || node.kind === 'expr').map((p) => (
+              {node.inputs.filter((p) => !p.message && (p.connected || node.kind === 'out' || node.kind === 'expr')).map((p) => (
                 <tr key={`i${p.name}`}>
                   <th scope="row"><span className="tag">in</span> {p.name}</th>
                   <td className="num">{formatValue(sim.read(p.slot))}</td>
@@ -276,7 +280,7 @@ function Inspector({ node, runner, sim, onOpenDefinition, onLookInside }: Inspec
                   <td />
                 </tr>
               ))}
-              {node.outputs.map((p) => {
+              {node.outputs.filter((p) => !p.message).map((p) => {
                 const id = signalId(p.name);
                 const known = sim.signal(id) !== undefined;
                 const on = runner.probes.includes(id);
@@ -297,6 +301,13 @@ function Inspector({ node, runner, sim, onOpenDefinition, onLookInside }: Inspec
               })}
             </tbody>
           </table>
+          {(inboxes.length > 0 || outboxes.length > 0) && (node.kind === 'module' || node.kind === 'system') && (
+            <p className="inspector-ports">
+              {inboxes.length > 0 && <>Receives messages at {inboxes.map((p) => p.name).join(', ')}. </>}
+              {outboxes.length > 0 && <>Sends messages from {outboxes.map((p) => p.name).join(', ')}. </>}
+              See the Messages tab for what is exchanged.
+            </p>
+          )}
         </div>
       </div>
     </section>

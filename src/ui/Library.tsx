@@ -21,7 +21,8 @@ export function Library({ docs, openId, activeId, activeSystem, broken, onOpen, 
   const match = (d: DocInfo) => !needle || d.name.toLowerCase().includes(needle) || (d.about ?? '').toLowerCase().includes(needle) || (d.category ?? '').toLowerCase().includes(needle);
 
   const systems = docs.filter((d) => d.kind === 'system' && match(d));
-  const modules = docs.filter((d) => d.kind !== 'system' && match(d));
+  const modules = docs.filter((d) => d.kind !== 'system' && d.kind !== 'types' && match(d));
+  const types = docs.filter((d) => d.kind === 'types' && match(d));
   const mine = (d: DocInfo) => d.doc.original === undefined;
   const groups = new Map<string, DocInfo[]>();
   for (const d of modules) {
@@ -79,6 +80,12 @@ export function Library({ docs, openId, activeId, activeSystem, broken, onOpen, 
             <ul>{groups.get(name)!.map((d) => row(d, false))}</ul>
           </section>
         ))}
+        {types.length > 0 && (
+          <section>
+            <h3>Messages and enums</h3>
+            <ul>{types.map((d) => row(d, false))}</ul>
+          </section>
+        )}
         {modules.length === 0 && needle && <p className="empty">No module matches.</p>}
       </div>
     </nav>

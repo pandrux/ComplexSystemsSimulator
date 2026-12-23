@@ -5,6 +5,7 @@ import type { Diagnostic, ResolvedChart, SignalRef, Simulation } from '../engine
 import { PhaseChart, TimeChart } from './charts';
 import { AllControls, SystemControls } from './Controls';
 import { Diagram } from './Diagram';
+import { MessagesTab } from './Messages';
 import { formatInput, formatValue } from './format';
 import { useRunnerState, useTick } from './hooks';
 import type { Runner } from './runner';
@@ -24,9 +25,10 @@ interface SimPanelProps {
   onOpenDefinition: (name: string) => void;
 }
 
-type Tab = 'charts' | 'diagram' | 'signals' | 'parameters' | 'events';
+type Tab = 'charts' | 'messages' | 'diagram' | 'signals' | 'parameters' | 'events';
 const TABS: { id: Tab; label: string }[] = [
   { id: 'charts', label: 'Charts' },
+  { id: 'messages', label: 'Messages' },
   { id: 'diagram', label: 'Diagram' },
   { id: 'signals', label: 'Signals' },
   { id: 'parameters', label: 'Parameters' },
@@ -89,6 +91,7 @@ export function SimPanel({ runner, systemName, about, problems, onJump, onOpenDe
           </div>
           <div className={stale ? 'tab-body stale' : 'tab-body'} role="tabpanel" id="sim-tabpanel" aria-labelledby={`tab-${tab}`}>
             {tab === 'charts' && <ChartsTab runner={runner} sim={sim} onShowSignals={() => setTab('signals')} />}
+            {tab === 'messages' && <MessagesTab runner={runner} sim={sim} />}
             {tab === 'diagram' && <Diagram runner={runner} sim={sim} onOpenDefinition={onOpenDefinition} />}
             {tab === 'signals' && <SignalsTab runner={runner} sim={sim} />}
             {tab === 'parameters' && <AllControls runner={runner} sim={sim} />}

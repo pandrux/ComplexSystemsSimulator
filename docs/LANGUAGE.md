@@ -206,8 +206,137 @@ end
 
 Connections only reach a subsystem through its declared inputs and outputs.
 
+## Messages and timers
+
+A signal is a value that is always there. A message is something that happens at
+a moment: one device sends it, and another receives it some time later, or
+never. Use messages for exchanges between devices and timers for anything that
+must happen within a time.
+
+```
+enum Aspect: Stop, Approach, Clear
+message WaysideStatus(device, aspect: Aspect) "Aspect of the signal a wayside unit watches"
+
+module WaysideUnit
+  param interval = 5
+  input aspect = Aspect.Stop
+  outbox radio
+  timer beacon
+
+  on start then
+    start beacon for interval
+  end
+
+  on timer beacon then
+    send WaysideStatus(device = 1, aspect = aspect) to radio
+    start beacon for interval
+  end
+end
+
+module Onboard
+  inbox radio
+  timer watchdog
+  state known = Aspect.Stop
+  output aspect = known
+  output timeLeft = remaining(watchdog)
+
+  on WaysideStatus from radio as status then
+    set known = status.aspect
+    start watchdog for 12
+  end
+
+  on timer watchdog then
+    set known = Aspect.Stop
+    emit "no status in time"
+  end
+end
+
+system RadioLink
+  param lossRate = 0.05 from 0 to 1
+  use WaysideUnit as wayside
+  use Onboard as onboard
+  connect wayside.radio -> onboard.radio with delay = 0.3, jitter = 0.2, loss = lossRate
+  chart "Time left on the watchdog": onboard.timeLeft
+end
+```
+
+### Message types and enums
+
+| Form | Meaning |
+| --- | --- |
+| `message Name(field, field: Enum) "description"` | A kind of message. Fields are numbers. Naming an enum makes the chart and log show value names. The field list and description are optional. |
+| `enum Name: First, Second, Third` | Named values counted from 0, used anywhere as `Name.First`. |
+
+Messages and enums are definitions like modules and systems. They can sit in the
+same text as the modules that use them or in a text of their own.
+
+### In a module
+
+| Form | Meaning |
+| --- | --- |
+| `inbox name`, `outbox name` | Ports that messages arrive at and leave from. |
+| `timer name` | Declares a timer. |
+| `send Name(field = value, ...) to outbox` | Sends a message. Fields left out are 0. |
+| `send Name(...) to outbox after 0.5` | Sends it after a delay, for example a processing time. |
+| `on Name from inbox as m then ... end` | Runs when that message arrives. Its fields are read as `m.field`. |
+| `on any from inbox as m then ... end` | Runs for every message that has no handler of its own. `send m to outbox` passes it on. |
+| `on timer name then ... end` | Runs when the timer runs out. |
+| `on start then ... end` | Runs once when the run begins. |
+| `start name for 10` | Starts the timer to run out once, 10 time units from now. Starting a running timer restarts it. |
+| `start name every 10` | Starts it to run out repeatedly. |
+| `cancel name` | Stops the timer. |
+| `set state = expression` | Changes a state at once. Only inside an `on` handler. |
+| `remaining(name)`, `running(name)` | Time a timer has left (0 when stopped), and whether it is running. |
+
+`from` can be left out when the module has one inbox, and `as` defaults to
+`msg`.
+
+Inside an `on` handler:
+
+- Use `set` to change state. Handlers run one after another, so each sees what
+  the one before it set. `rate`, `next` and `when` are not allowed, because they
+  describe change over time.
+- Outputs cannot be assigned. Keep the value in a state and define the output
+  from it in the main behaviour.
+- Inputs and outputs can be read; they hold the values of the latest step.
+- `random()` and `normal()` give a fresh value on every call.
+
+`send`, `start` and `cancel` also work in the main behaviour, typically inside
+a `when`.
+
+### In a system
+
+`connect a.outbox -> b.inbox with delay = 0.3, jitter = 0.2, loss = 0.05`
+
+| Setting | Meaning |
+| --- | --- |
+| `delay` | Time each message spends in transit. |
+| `jitter` | Extra random delay, between 0 and this much. |
+| `loss` | Share of messages that never arrive, from 0 to 1. |
+
+The settings are optional and may use the system's params, so they can be
+changed while running. An outbox may feed several inboxes (each gets a copy)
+and an inbox may be fed from several outboxes.
+
+A system can declare `inbox` and `outbox` ports of its own and connect them
+inside, so that messages pass in and out of it when it is used in another
+system. Link settings along the way add up.
+
+### Timing
+
+Messages arrive and timers run out at their exact times, whatever the timestep:
+a message sent at 4 over a link with a delay of 0.37 arrives at 4.37. At each
+step, everything due by that step's time is handled first, in time order, and
+then the step's signals are computed. A handler therefore sees signal values
+that are at most one timestep old.
+
+A message nobody handles is recorded as ignored and reported once in the event
+log. A message sent from an unconnected outbox is recorded as not connected.
+
 ## How a step runs
 
+0. Messages that are due are delivered and timers that are due run out, in time
+   order, each running its `on` handler.
 1. Every output is computed from the current states and inputs. The simulator
    orders this so each signal is up to date before anything uses it.
 2. Rates, `next` values, `when` triggers and events are collected with all

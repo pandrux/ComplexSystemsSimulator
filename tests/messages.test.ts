@@ -336,6 +336,7 @@ end`;
     second.restore(first.capture());
     expect(second.time).toBeCloseTo(9, 9);
     expect(second.messages.length).toBe(2);
+    expect(second.eventCount).toBe(first.eventCount);
     second.advance(12.05);
     expect(second.messages.slice(0, 2).map((m) => m.status)).toEqual(['delivered', 'delivered']);
     expect(second.value('onboard.count')).toBe(2);

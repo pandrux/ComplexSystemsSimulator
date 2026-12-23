@@ -202,6 +202,8 @@ export interface Snapshot {
   messages: MessageRecord[];
   timerLog: TimerRecord[];
   messageCount: number;
+  events: SimEvent[];
+  eventCount: number;
 }
 
 const MAX_EVENTS = 400;
@@ -677,6 +679,7 @@ export class Simulation implements EventHost {
     const snap: Snapshot = {
       time: this.mem.time, states: new Map(), hidden: new Map(), overrides: new Map(), texts: new Map(),
       pending: [], messages: this.messages.slice(), timerLog: this.timerLog.slice(), messageCount: this.messageCount,
+      events: this.mem.events.slice(), eventCount: this.eventCount,
     };
     for (const leaf of this.leaves) {
       snap.texts.set(leaf.path, leaf.info.def.text);
@@ -716,6 +719,9 @@ export class Simulation implements EventHost {
     this.messages = snap.messages.slice();
     this.timerLog = snap.timerLog.slice();
     this.messageCount = snap.messageCount;
+    mem.events.push(...snap.events);
+    this.droppedEvents = snap.eventCount - snap.events.length;
+    this.eventCount = snap.eventCount;
 
     // Instances whose module text is unchanged carry on exactly; new or edited ones start afresh.
     const fresh: Leaf[] = [];

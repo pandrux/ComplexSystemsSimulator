@@ -20,6 +20,8 @@ export class Runner {
   lagging = false;
   /** Signals the user picked to plot, by id. */
   probes: string[] = [];
+  /** Span of time the sequence chart shows, as a fraction of `window`. Messages need a closer view than signals. */
+  sequenceZoom = 0.25;
 
   private target = 0;
   private last = 0;
@@ -64,6 +66,12 @@ export class Runner {
   setWindow(window: number): void {
     this.window = window;
     this.syncRecorder();
+    this.emitState();
+    this.invalidate();
+  }
+
+  setSequenceZoom(zoom: number): void {
+    this.sequenceZoom = zoom;
     this.emitState();
     this.invalidate();
   }
@@ -124,6 +132,23 @@ export class Runner {
     if (!sim) return;
     this.pause();
     sim.step();
+    sim.refresh();
+    this.target = sim.time;
+    this.emitState();
+    this.invalidate();
+  }
+
+  /** Pause, then advance until the next message is sent or arrives. */
+  nextMessage(): void {
+    const sim = this.sim;
+    if (!sim) return;
+    this.pause();
+    const before = sim.messageVersion;
+    const started = performance.now();
+    // Give up after a moment if nothing is sending, so the page never hangs.
+    while (sim.messageVersion === before && !sim.failure && !sim.finished && performance.now() - started < 400) {
+      sim.stepToNextMessage(500);
+    }
     sim.refresh();
     this.target = sim.time;
     this.emitState();

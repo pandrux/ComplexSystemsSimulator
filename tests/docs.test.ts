@@ -6,7 +6,7 @@ import { BUILTIN_MODULES, EXAMPLE_TYPES } from '../src/library';
 /** Complete definitions shown in a Markdown file's code blocks. */
 function examples(path: string): string[] {
   const text = readFileSync(new URL(path, import.meta.url), 'utf8');
-  return [...text.matchAll(/```\n((?:module|system) [\s\S]*?)```/g)].map((m) => m[1]);
+  return [...text.matchAll(/```\n((?:module|system|message|enum) [\s\S]*?)```/g)].map((m) => m[1]);
 }
 
 describe.each(['../README.md', '../docs/LANGUAGE.md'])('examples in %s', (path) => {

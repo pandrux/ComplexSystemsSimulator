@@ -545,3 +545,29 @@ table.values .row-critical td { background: var(--critical-soft); }
 @media (prefers-reduced-motion: reduce) {
   * { scroll-behavior: auto !important; transition: none !important; }
 }
+
+/* ---------------------------------------------------------------- messages */
+
+.messages-tab { display: grid; gap: 16px; }
+.sequence-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px 16px; flex-wrap: wrap; }
+.sequence-canvas { display: block; width: 100%; height: 540px; touch-action: pan-y; }
+.chart-tip.sequence-tip { display: grid; gap: 1px; max-width: 300px; }
+.chart-tip.sequence-tip[hidden] { display: none; }
+.chart-tip.sequence-tip span { color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.section-title { font-size: 13px; font-weight: 600; }
+.mark-arrow { font-size: 9px; color: var(--text-muted); }
+.mark-open { display: inline-block; width: 9px; height: 9px; border-radius: 50%; border: 1.5px solid var(--text-muted); }
+.mark-diamond { display: inline-block; width: 8px; height: 8px; border: 1.5px solid var(--text-muted); transform: rotate(45deg); margin: 0 2px; }
+.mark-square { display: inline-block; width: 7px; height: 7px; background: var(--text); }
+table.values td .key { vertical-align: middle; margin-right: 2px; }
+
+.edge.message { stroke-dasharray: 1 5; stroke-width: 2.4; stroke-linecap: round; }
+.edge.message.active { stroke-width: 3; }
+.port.message { fill: var(--text-muted); stroke: var(--text-muted); }
+.inspector-ports { color: var(--text-muted); font-size: 13px; padding-top: 8px; max-width: 60ch; }
+
+.sequence-tools { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+
+/* Grid children must be allowed to shrink, or a wide canvas pushes the page sideways on narrow screens. */
+.messages-tab > *, .charts-tab > *, .diagram > * { min-width: 0; }
+.sequence-head > div { min-width: 0; flex: 1 1 240px; }

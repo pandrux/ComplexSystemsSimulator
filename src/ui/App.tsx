@@ -191,7 +191,7 @@ export function App({ handedOver, onSnapshot }: AppProps) {
 
   const dark = isDark();
   const toggleTheme = () => setThemeMode(dark ? 'light' : 'dark');
-  const kindWord = openInfo.kind === 'system' ? 'System' : openInfo.kind === 'module' ? 'Module' : 'Definition';
+  const kindWord = openInfo.kind === 'system' ? 'System' : openInfo.kind === 'module' ? 'Module' : openInfo.kind === 'types' ? 'Messages' : 'Definition';
 
   return (
     <div className="app" data-pane={pane}>

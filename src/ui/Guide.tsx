@@ -35,6 +35,48 @@ const SYSTEM_EXAMPLE = `system LevelControl
   chart "Level": tank.level as "Level", target as "Target"
 end`;
 
+const MESSAGE_EXAMPLE = `enum Aspect: Stop, Approach, Clear
+message WaysideStatus(device, aspect: Aspect)
+
+module WaysideUnit
+  param interval = 5
+  input aspect = Aspect.Stop
+  outbox radio
+  timer beacon
+
+  on start then
+    start beacon for interval
+  end
+
+  on timer beacon then
+    send WaysideStatus(device = 1, aspect = aspect) to radio
+    start beacon for interval
+  end
+end
+
+module Onboard
+  inbox radio
+  timer watchdog
+  state known = Aspect.Stop
+  output aspect = known
+
+  on WaysideStatus from radio as status then
+    set known = status.aspect
+    start watchdog for 12
+  end
+
+  on timer watchdog then
+    set known = Aspect.Stop
+    emit "no status in time"
+  end
+end
+
+system Link
+  use WaysideUnit as wayside
+  use Onboard as onboard
+  connect wayside.radio -> onboard.radio with delay = 0.3, jitter = 0.2, loss = 0.05
+end`;
+
 export function Guide() {
   return (
     <div className="guide">
@@ -96,6 +138,46 @@ export function Guide() {
           <code>window 60</code> for the time span the charts show, <code>stop at 100</code>.
         </dd>
       </dl>
+
+      <h3>Messages and timers</h3>
+      <p>
+        Signals are values that are always there. A message is something that happens at a moment: one device sends it, and another receives
+        it some time later, or never. Use messages for exchanges between devices, and timers for what must happen within a time.
+      </p>
+      <pre>{MESSAGE_EXAMPLE}</pre>
+      <dl>
+        <dt><code>message Name(field, field: Enum)</code></dt>
+        <dd>Declares a kind of message. Fields are numbers; naming an enum makes the chart and log show its value names.</dd>
+        <dt><code>enum Name: First, Second, Third</code></dt>
+        <dd>Named values, counted from 0. Use them anywhere as <code>Name.First</code>.</dd>
+        <dt><code>inbox name</code>, <code>outbox name</code></dt>
+        <dd>Ports that messages arrive at and leave from. A system can have them too, to pass messages in and out.</dd>
+        <dt><code>send Name(field = value) to outbox after 0.5</code></dt>
+        <dd>Sends a message. <code>after</code> is optional. Fields you leave out are 0. Works in handlers and in the main behaviour.</dd>
+        <dt><code>on Name from inbox as m then … end</code></dt>
+        <dd>
+          Runs when that message arrives; read its fields as <code>m.field</code>. Leave out <code>from</code> when the module has one inbox, and{' '}
+          <code>as</code> to use the name <code>msg</code>. <code>on any from inbox as m</code> handles every message, and <code>send m to outbox</code> passes it on.
+        </dd>
+        <dt><code>timer name</code>, <code>start name for 10</code>, <code>start name every 10</code>, <code>cancel name</code></dt>
+        <dd>
+          A timer runs once (<code>for</code>) or repeats (<code>every</code>). Starting a running timer restarts it. <code>remaining(name)</code> and{' '}
+          <code>running(name)</code> read it as a signal.
+        </dd>
+        <dt><code>on timer name then … end</code>, <code>on start then … end</code></dt>
+        <dd>Run when the timer runs out, and once when the run begins.</dd>
+        <dt><code>set state = expression</code></dt>
+        <dd>Changes a state at once, inside an <code>on</code> handler. Handlers run one after another, so each sees what the previous one set.</dd>
+        <dt><code>connect a.outbox -&gt; b.inbox with delay = 0.3, jitter = 0.2, loss = 0.05</code></dt>
+        <dd>
+          Connects message ports. <code>delay</code> is the time in transit, <code>jitter</code> adds up to that much extra at random, and{' '}
+          <code>loss</code> is the share of messages lost. An outbox may feed several inboxes, and an inbox may have several sources.
+        </dd>
+      </dl>
+      <p>
+        Messages and timers happen at their exact times, whatever the timestep. The Messages tab draws them as a sequence chart, and
+        <strong> Step to next message</strong> walks through an exchange one message at a time.
+      </p>
 
       <h3>How a step runs</h3>
       <p>

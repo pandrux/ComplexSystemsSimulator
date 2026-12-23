@@ -14,6 +14,12 @@ There are two kinds of definition:
   system can declare its own inputs, outputs and params, so it can be used
   inside another system like a module.
 
+Modules talk to each other in two ways. **Signals** are values that are always
+there (a level, a speed). **Messages** happen at a moment: a device sends one,
+it crosses a link with delay and loss, and another device handles it, with
+**timers** for anything that must happen within a time. Both can be mixed in
+one model.
+
 ```
 module Tank
   input  inflow = 0 [m3/s]
@@ -39,6 +45,32 @@ system LevelControl
   chart "Level": tank.level as "Level", target as "Target"
 end
 ```
+
+Messages and timers look like this:
+
+```
+enum Aspect: Stop, Approach, Clear
+message WaysideStatus(device, aspect: Aspect)
+
+module Onboard
+  inbox radio
+  timer watchdog
+  state known = Aspect.Stop
+  output aspect = known
+
+  on WaysideStatus from radio as status then
+    set known = status.aspect
+    start watchdog for 12
+  end
+
+  on timer watchdog then
+    set known = Aspect.Stop
+    emit "no status in time"
+  end
+end
+```
+
+and are connected with `connect wayside.radio -> onboard.radio with delay = 0.3, loss = 0.05`.
 
 The full language is described in [docs/LANGUAGE.md](docs/LANGUAGE.md) and in
 the app under **Language guide**.
@@ -69,6 +101,9 @@ server component.
   span. Tabs:
   - **Charts**: the charts the system declares, its top-level controls, and any
     signals you picked.
+  - **Messages**: a live sequence chart of the messages between devices, with
+    lost messages, timers running out and events marked, plus a message log.
+    **Step to next message** walks through an exchange one message at a time.
   - **Diagram**: the wiring with live values. Select a block to change its
     params; double-click a subsystem to look inside.
   - **Signals**: every signal with its current value; tick one to plot it.
@@ -86,6 +121,7 @@ server component.
 | SupplyChain | Delays and stock policies producing the bullwhip effect |
 | FireflySync | Kuramoto oscillators falling into step as coupling rises |
 | LorenzAttractor | Chaos: two copies that start a millionth apart |
+| TrainControlWalkthrough | Messages and timers: a wayside unit, an onboard computer and a back office exchanging status, reports and acknowledgements over lossy links, driving a simulated train. Illustrative, not taken from any specification |
 
 ## How the engine works
 
@@ -107,8 +143,10 @@ sim.setTunable('target', 3);         // change a param while running
 3. **Build** (`build.ts`). Flattens nested systems into module instances,
    resolves connections, compiles every instance to closures over one
    `Float64Array`, and orders the work.
-4. **Run** (`simulation.ts`). Each step computes all outputs, then updates all
-   states together, with Euler or fourth-order Runge-Kutta integration.
+4. **Run** (`simulation.ts`). Each step first delivers the messages and fires
+   the timers that are due (kept in a queue ordered by exact time), then
+   computes all outputs, then updates all states together, with Euler or
+   fourth-order Runge-Kutta integration.
 
 Scheduling is by output group rather than by module, so feedback through a
 state (a tank level driving a controller that drives the same tank's valve)
@@ -131,7 +169,10 @@ docs/          language reference
 
 ## Limits in this version
 
-- All values are numbers; there are no vectors or arrays of instances.
+- All values are numbers, including message fields; there are no vectors or
+  arrays of instances.
+- Message timing is not yet checked against requirements: you can see when a
+  timer runs out, but there is no pass/fail report such as "B within 5 of A".
 - Fixed timestep; no adaptive step size or zero-crossing detection.
 - The diagram is a view of the text. Wiring is edited in the definition, not by
   dragging.

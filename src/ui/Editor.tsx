@@ -8,9 +8,16 @@ import { FUNCTION_REFERENCE } from '../engine';
 const LINE_HEIGHT = 20;
 
 const STRUCTURE = new Set(['module', 'system', 'end', 'use', 'connect', 'chart', 'phase', 'watch']);
+/** Words that are keywords only at the start of a line, so they stay usable as names elsewhere. */
+const LEADING: Record<string, string> = {
+  message: 'tok-structure', enum: 'tok-structure',
+  inbox: 'tok-declare', outbox: 'tok-declare', timer: 'tok-declare',
+  on: 'tok-flow', send: 'tok-flow', set: 'tok-flow', start: 'tok-flow', cancel: 'tok-flow',
+  about: 'tok-flow', category: 'tok-flow', timestep: 'tok-flow', method: 'tok-flow', speed: 'tok-flow',
+  seed: 'tok-flow', stop: 'tok-flow', window: 'tok-flow',
+};
 const DECLARE = new Set(['input', 'output', 'param', 'state', 'let']);
-const FLOW = new Set(['if', 'then', 'else', 'when', 'emit', 'rate', 'next', 'and', 'or', 'not', 'as', 'with', 'from', 'to', 'vs']);
-const SETTING = new Set(['about', 'category', 'timestep', 'method', 'speed', 'seed', 'stop', 'at', 'window', 'euler', 'rk4']);
+const FLOW = new Set(['if', 'then', 'else', 'when', 'emit', 'rate', 'next', 'and', 'or', 'not', 'as', 'with', 'from', 'to', 'vs', 'after', 'every']);
 const VALUE = new Set(['time', 't', 'dt', 'pi', 'inf', 'true', 'false']);
 const FUNCTIONS = new Set(FUNCTION_REFERENCE.map((f) => f.name));
 
@@ -34,7 +41,7 @@ function highlightLine(line: string, key: number): ReactNode {
       if (STRUCTURE.has(text)) cls = 'tok-structure';
       else if (DECLARE.has(text)) cls = 'tok-declare';
       else if (FLOW.has(text)) cls = 'tok-flow';
-      else if (SETTING.has(text) && first) cls = 'tok-flow';
+      else if (first && LEADING[text] && next !== '=' && !/^\s*=/.test(line.slice(TOKEN.lastIndex))) cls = LEADING[text];
       else if (VALUE.has(text)) cls = 'tok-number';
       else if (FUNCTIONS.has(text) && next === '(') cls = 'tok-function';
     }
