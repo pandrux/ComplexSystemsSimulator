@@ -94,6 +94,11 @@ export interface GraphNode {
 export interface GraphEdge {
   from: { node: string; port: string };
   to: { node: string; port: string };
+  /**
+   * True when the source does not react within the same step (it is a state, or
+   * is computed from states only). Such edges are where feedback loops close.
+   */
+  delayed: boolean;
 }
 
 /** The wiring of one system, for the diagram. */

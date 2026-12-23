@@ -11,6 +11,14 @@ export const RESERVED = new Set([
   'time', 't', 'dt', 'pi', 'inf',
 ]);
 
+/** Default instance name for a module: Tank -> tank, PID -> pid, SIRModel -> sirModel. */
+export function instanceNameFor(defName: string): string {
+  const caps = /^[A-Z]+/.exec(defName)?.[0] ?? '';
+  if (caps.length === 0) return defName;
+  const lead = caps.length === defName.length || caps.length === 1 ? caps.length : caps.length - 1;
+  return defName.slice(0, lead).toLowerCase() + defName.slice(lead);
+}
+
 class ParseError extends Error {
   constructor(message: string, public span: Span) {
     super(message);
@@ -606,7 +614,7 @@ class Parser {
   private parseUse(): UseStmt {
     this.advance();
     const defTok = this.expectName('the name of a module or system to use');
-    let instName = defTok.text.charAt(0).toLowerCase() + defTok.text.slice(1);
+    let instName = instanceNameFor(defTok.text);
     let instTok = defTok;
     if (this.matchWord('as')) {
       instTok = this.expectName('a name for this instance');

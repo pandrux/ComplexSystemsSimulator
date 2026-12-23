@@ -6,7 +6,7 @@ import { buildSimulation, type BuildResult } from './build';
 import { parse } from './parser';
 
 export * from './ast';
-export { parse } from './parser';
+export { parse, instanceNameFor } from './parser';
 export { analyzeModule, type ModuleInfo } from './analyze';
 export { buildSimulation, type BuildResult } from './build';
 export {
@@ -31,14 +31,20 @@ export interface Program {
   bySource: Map<string, Definition[]>;
   /** Problems found while reading each source. */
   diagnostics: Map<string, Diagnostic[]>;
+  /**
+   * Definitions whose text has syntax errors. They are only partly understood,
+   * so they must not run: pass this to buildSimulation.
+   */
+  broken: Set<string>;
 }
 
 /** Parse a set of sources into one program and check every module in it. */
 export function loadProgram(sources: SourceFile[]): Program {
-  const program: Program = { defs: new Map(), origin: new Map(), bySource: new Map(), diagnostics: new Map() };
+  const program: Program = { defs: new Map(), origin: new Map(), bySource: new Map(), diagnostics: new Map(), broken: new Set() };
   for (const source of sources) {
     const { definitions, diagnostics } = parse(source.text);
     const found: Diagnostic[] = [...diagnostics];
+    const syntaxErrors = diagnostics.some((d) => d.severity === 'error');
     for (const def of definitions) {
       const existing = program.origin.get(def.name);
       if (existing !== undefined) {
@@ -52,6 +58,7 @@ export function loadProgram(sources: SourceFile[]): Program {
       }
       program.defs.set(def.name, def);
       program.origin.set(def.name, source.id);
+      if (syntaxErrors) program.broken.add(def.name);
       if (def.type === 'module') found.push(...analyzeModule(def).diagnostics);
     }
     program.bySource.set(source.id, definitions);
@@ -66,5 +73,5 @@ export function simulate(sources: string | string[], systemName: string): BuildR
   const program = loadProgram(list);
   const parseErrors = [...program.diagnostics.values()].flat().filter((d) => d.severity === 'error');
   if (parseErrors.length > 0) return { diagnostics: parseErrors };
-  return buildSimulation(program.defs, systemName);
+  return buildSimulation(program.defs, systemName, program.broken);
 }

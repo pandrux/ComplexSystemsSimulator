@@ -169,7 +169,8 @@ end`,
   category "Chaos"
   timestep 0.005
   method rk4
-  speed 1
+  speed 3
+  window 45
 
   use Lorenz as first
   use Lorenz as second with startX = 1.000001

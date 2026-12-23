@@ -429,3 +429,17 @@ end`, 'S');
     expect(sim.value('tank.level')).toBeCloseTo(0.95, 12);
   });
 });
+
+describe('half-typed definitions', () => {
+  it('does not run a module whose text has syntax errors', async () => {
+    const { loadProgram, buildSimulation } = await import('../src/engine');
+    const program = loadProgram([
+      { id: 'm', text: 'module Leak\n  state x = 1\n  output out = x\n  rate x = -x *\nend' },
+      { id: 's', text: 'system S\n  use Leak as leak\nend' },
+    ]);
+    expect(program.broken.has('Leak')).toBe(true);
+    const result = buildSimulation(program.defs, 'S', program.broken);
+    expect(result.sim).toBeUndefined();
+    expect(result.diagnostics[0].message).toContain('"Leak" has syntax errors');
+  });
+});

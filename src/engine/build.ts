@@ -31,7 +31,13 @@ interface SysScope {
   inputs: Map<string, Leaf>;
   outputs: Map<string, Leaf>;
   exprs: Leaf[];
-  edges: GraphEdge[];
+  edges: ScopeEdge[];
+}
+
+/** A diagram edge plus the signal it carries, so its timing can be worked out once wiring is complete. */
+interface ScopeEdge extends GraphEdge {
+  srcLeaf: Leaf;
+  srcSlot: number;
 }
 
 interface Endpoint {
@@ -70,8 +76,13 @@ function portModule(name: string, decl: Decl): ModuleDef {
   };
 }
 
-export function buildSimulation(defs: Map<string, Definition>, systemName: string): BuildResult {
-  const builder = new Builder(defs);
+/**
+ * Build a runnable simulation of one system. `broken` names definitions whose
+ * text has syntax errors; using one of them is reported instead of running a
+ * half-understood model.
+ */
+export function buildSimulation(defs: Map<string, Definition>, systemName: string, broken: ReadonlySet<string> = new Set()): BuildResult {
+  const builder = new Builder(defs, broken);
   const sim = builder.build(systemName);
   return { sim, diagnostics: builder.diagnostics };
 }
@@ -85,7 +96,7 @@ class Builder {
   private exprCount = 0;
   private tooBig = false;
 
-  constructor(private defs: Map<string, Definition>) {}
+  constructor(private defs: Map<string, Definition>, private broken: ReadonlySet<string>) {}
 
   private error(message: string, span: Span, def: string): void {
     this.diagnostics.push({ severity: 'error', message, span, def });
@@ -104,6 +115,10 @@ class Builder {
         severity: 'error', message: `There is no system named "${systemName}".`,
         span: { line: 1, col: 1, offset: 0, length: 1 }, def: systemName,
       });
+      return undefined;
+    }
+    if (this.broken.has(def.name)) {
+      this.error(`System "${def.name}" has syntax errors. Fix them to run it.`, def.nameSpan, def.name);
       return undefined;
     }
     const root = this.instantiateSystem(def, '', new Map(), [def.name]);
@@ -240,6 +255,10 @@ class Builder {
         this.error(`There is no module or system named "${use.defName}".${suggest(use.defName, this.defs.keys())}`, use.defSpan, def.name);
         continue;
       }
+      if (this.broken.has(target.name)) {
+        this.error(`"${target.name}" has syntax errors; fix them to use it here.`, use.defSpan, def.name);
+        continue;
+      }
       const args = new Map<string, Bound>();
       for (const arg of use.args) {
         if (args.has(arg.name)) this.error(`"${arg.name}" is set twice.`, arg.span, def.name);
@@ -289,9 +308,30 @@ class Builder {
       driven.add(key);
       target.leaf.sources[target.index] = source.leaf;
       target.leaf.sourceSlots[target.index] = source.slot;
-      scope.edges.push({ from: { node: source.node, port: source.port }, to: { node: target.node, port: target.port } });
+      scope.edges.push({ from: { node: source.node, port: source.port }, to: { node: target.node, port: target.port }, delayed: false, srcLeaf: source.leaf, srcSlot: source.slot });
     }
     return scope;
+  }
+
+  /**
+   * True when the signal in `slot` of `leaf` cannot change within a step in
+   * response to anything else: it is a state, or is computed from states alone.
+   * Pass-through plumbing (system ports, expressions) is looked through.
+   */
+  private isDelayed(leaf: Leaf, slot: number, seen = new Set<Leaf>()): boolean {
+    const out = leaf.info.outputs.find((o) => leaf.base + o.offset === slot);
+    if (!out) return true;
+    const stage = leaf.info.outputStage.get(out.name);
+    if (stage === undefined) return true;
+    const inputs = leaf.info.stages[stage].inputs;
+    if (inputs.length === 0) return true;
+    if (leaf.kind === 'module' || seen.has(leaf)) return false;
+    seen.add(leaf);
+    return inputs.every((name) => {
+      const k = leaf.info.inputs.findIndex((i) => i.name === name);
+      const src = leaf.sources[k];
+      return src === undefined || this.isDelayed(src, leaf.sourceSlots[k]!, seen);
+    });
   }
 
   private noteInnerErrors(before: number, inner: string, use: UseStmt, outer: string): void {
@@ -475,7 +515,7 @@ class Builder {
       const src = signals.get(input.name)!;
       leaf.sources[i] = src.leaf;
       leaf.sourceSlots[i] = src.slot;
-      scope.edges.push({ from: { node: src.node, port: src.port }, to: { node: name, port: input.name } });
+      scope.edges.push({ from: { node: src.node, port: src.port }, to: { node: name, port: input.name }, delayed: false, srcLeaf: src.leaf, srcSlot: src.slot });
     });
     this.tasks.push((sim) => {
       // Params of the synthetic module mirror the enclosing system's params.
@@ -715,7 +755,8 @@ class Builder {
     for (const [name, leaf] of scope.outputs) {
       nodes.push({ id: name, kind: 'out', type: 'output', path: leaf.path, text: leaf.info.def.text, ...leafPorts(leaf) });
     }
-    const graph: ScopeGraph = { path: scope.path, system: scope.def.name, nodes, edges: scope.edges };
+    const edges: GraphEdge[] = scope.edges.map((e) => ({ from: e.from, to: e.to, delayed: this.isDelayed(e.srcLeaf, e.srcSlot) }));
+    const graph: ScopeGraph = { path: scope.path, system: scope.def.name, nodes, edges };
     sim.graphs.set(scope.path, graph);
   }
 
