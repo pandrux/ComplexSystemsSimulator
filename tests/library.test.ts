@@ -20,6 +20,7 @@ describe('built-in library', () => {
   it('gives every module a description and a category', () => {
     for (const def of program.defs.values()) {
       if (def.name === 'Custom' || def.name === 'Fresh') continue;
+      if (def.type !== 'module' && def.type !== 'system') continue;
       expect(def.about, def.name).toBeTruthy();
       expect(def.category, def.name).toBeTruthy();
     }

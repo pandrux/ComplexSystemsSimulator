@@ -1,7 +1,7 @@
 import type { Method } from './ast';
 import type { ModuleInfo } from './analyze';
 import type { Action, Num } from './compile';
-import { DelayLine, Mem, Recorder, type DelaySnapshot, type SimEvent } from './memory';
+import { DelayLine, Mem, Recorder, type DelaySnapshot, type EventHost, type Msg, type MsgType, type SimEvent } from './memory';
 
 export type LeafKind = 'module' | 'in' | 'out' | 'expr';
 
@@ -23,6 +23,73 @@ export interface Leaf {
   run: Action;
   /** One action per stage of the module: computes that stage's outputs only. */
   stageRuns: Action[];
+  /** Position among all instances of the simulation. */
+  index: number;
+  /** Per outbox: every inbox its messages reach. */
+  routes: Route[][];
+  /** Per inbox: the handler for each message type, and the "on any" handler. */
+  onMessage: Map<number, MessageHandler>[];
+  onAny: (MessageHandler | undefined)[];
+  /** Per timer: what runs when it expires. */
+  onTimer: (Action | undefined)[];
+  onStart: Action | undefined;
+}
+
+/** Properties of one message connection. Each is evaluated when a message is sent. */
+export interface Link {
+  delay?: Num;
+  jitter?: Num;
+  loss?: Num;
+}
+
+/** Where messages from an outbox end up, and the links they cross on the way. */
+export interface Route {
+  leaf: Leaf;
+  inbox: number;
+  hops: Link[];
+}
+
+export interface MessageHandler {
+  run: Action;
+  /** First slot the message's fields are copied into before the handler runs; -1 for "on any". */
+  slot: number;
+}
+
+export type MessageStatus = 'in flight' | 'delivered' | 'lost' | 'unhandled' | 'no receiver';
+
+/** One message, from the moment it is sent. Kept for the sequence chart and the message log. */
+export interface MessageRecord {
+  id: number;
+  type: MsgType;
+  values: number[];
+  /** Path of the sending instance. */
+  from: string;
+  /** Path of the receiving instance; undefined when the outbox is not connected. */
+  to: string | undefined;
+  sentAt: number;
+  /** When it arrives (or would have arrived, if lost). */
+  arriveAt: number;
+  status: MessageStatus;
+}
+
+/** A timer running out. */
+export interface TimerRecord {
+  time: number;
+  source: string;
+  timer: string;
+}
+
+interface QueuedEvent {
+  time: number;
+  /** Tie-break: events at the same time run in the order they were scheduled. */
+  seq: number;
+  kind: 'deliver' | 'timer';
+  leaf: Leaf;
+  /** Inbox index or timer index. */
+  index: number;
+  msg?: Msg;
+  record?: MessageRecord;
+  generation?: number;
 }
 
 /** One entry of the evaluation order. */
@@ -76,6 +143,8 @@ export interface GraphPort {
   unit?: string;
   doc?: string;
   connected?: boolean;
+  /** True for an inbox or outbox. Message ports carry no value, so `slot` is -1. */
+  message?: boolean;
 }
 
 export interface GraphNode {
@@ -99,6 +168,8 @@ export interface GraphEdge {
    * is computed from states only). Such edges are where feedback loops close.
    */
   delayed: boolean;
+  /** True for a connection that carries messages rather than a signal. */
+  message?: boolean;
 }
 
 /** The wiring of one system, for the diagram. */
@@ -124,11 +195,20 @@ export interface Snapshot {
   states: Map<string, number>;
   hidden: Map<string, { text: string; values: number[]; delays: DelaySnapshot[] }>;
   overrides: Map<string, number>;
+  /** Source text of each instance's module, to tell unchanged instances from edited ones. */
+  texts: Map<string, string>;
+  /** Messages on their way when the snapshot was taken. */
+  pending: { time: number; to: string; inbox: string; type: string; values: number[]; record: MessageRecord }[];
+  messages: MessageRecord[];
+  timerLog: TimerRecord[];
+  messageCount: number;
 }
 
 const MAX_EVENTS = 400;
+const MAX_MESSAGES = 1500;
+const MAX_EVENTS_PER_STEP = 100000;
 
-export class Simulation {
+export class Simulation implements EventHost {
   readonly mem: Mem;
   readonly recorder = new Recorder();
   leaves: Leaf[] = [];
@@ -159,9 +239,25 @@ export class Simulation {
   eventCount = 0;
   private droppedEvents = 0;
 
+  /** Instances that send or receive messages, in the order they were declared. */
+  lifelines: string[] = [];
+  msgTypes = new Map<string, MsgType>();
+  /** Recent messages, oldest first. */
+  messages: MessageRecord[] = [];
+  /** Total messages sent, including ones no longer kept in `messages`. */
+  messageCount = 0;
+  /** Bumped whenever a message is sent or arrives. */
+  messageVersion = 0;
+  timerLog: TimerRecord[] = [];
+  /** Pending deliveries and timer expiries: a binary heap ordered by time. */
+  private queue: QueuedEvent[] = [];
+  private queueSeq = 0;
+  private unhandledNoted = new Set<string>();
+
   constructor(readonly systemName: string, readonly settings: SimSettings, size: number) {
     this.mem = new Mem(size);
     this.mem.dt = settings.timestep;
+    this.mem.host = this;
   }
 
   get time(): number {
@@ -213,7 +309,8 @@ export class Simulation {
     this.applyTunables();
   }
 
-  reset(): void {
+  /** Back to time 0. `runStart` is false only while restoring a snapshot. */
+  reset(runStart = true): void {
     const mem = this.mem;
     mem.V.fill(0);
     mem.R.fill(0);
@@ -230,10 +327,199 @@ export class Simulation {
     this.finished = false;
     this.eventCount = 0;
     this.droppedEvents = 0;
+    this.queue.length = 0;
+    this.queueSeq = 0;
+    this.messages = [];
+    this.messageCount = 0;
+    this.messageVersion++;
+    this.timerLog = [];
+    this.unhandledNoted.clear();
+    mem.current = undefined;
     this.applyTunables();
     for (const r of this.resetters) r();
     this.recorder.clear();
+    if (runStart) this.runStart(this.leaves);
     this.refresh();
+  }
+
+  // ------------------------------------------------------- messages and timers
+
+  private runStart(leaves: Leaf[]): void {
+    const mem = this.mem;
+    mem.major = true;
+    mem.record = true;
+    for (const leaf of leaves) leaf.onStart?.();
+  }
+
+  private enqueue(event: Omit<QueuedEvent, 'seq'>): void {
+    const q = this.queue;
+    const item: QueuedEvent = { ...event, seq: this.queueSeq++ };
+    let i = q.length;
+    q.push(item);
+    while (i > 0) {
+      const parent = (i - 1) >> 1;
+      if (q[parent].time < item.time || (q[parent].time === item.time && q[parent].seq < item.seq)) break;
+      q[i] = q[parent];
+      i = parent;
+    }
+    q[i] = item;
+  }
+
+  private dequeue(): QueuedEvent {
+    const q = this.queue;
+    const top = q[0];
+    const last = q.pop()!;
+    const n = q.length;
+    if (n > 0) {
+      let i = 0;
+      for (;;) {
+        let child = 2 * i + 1;
+        if (child >= n) break;
+        const right = child + 1;
+        if (right < n && (q[right].time < q[child].time || (q[right].time === q[child].time && q[right].seq < q[child].seq))) child = right;
+        if (last.time < q[child].time || (last.time === q[child].time && last.seq < q[child].seq)) break;
+        q[i] = q[child];
+        i = child;
+      }
+      q[i] = last;
+    }
+    return top;
+  }
+
+  private logMessage(record: Omit<MessageRecord, 'id'>): MessageRecord {
+    const full: MessageRecord = { ...record, id: this.messageCount++ };
+    this.messages.push(full);
+    if (this.messages.length > MAX_MESSAGES * 2) this.messages.splice(0, this.messages.length - MAX_MESSAGES);
+    this.messageVersion++;
+    return full;
+  }
+
+  post(leafIndex: number, outbox: number, type: MsgType, values: number[], after: number): void {
+    const mem = this.mem;
+    const leaf = this.leaves[leafIndex];
+    const routes = leaf.routes[outbox];
+    const now = mem.time;
+    if (routes.length === 0) {
+      this.logMessage({ type, values, from: leaf.path, to: undefined, sentAt: now, arriveAt: now + after, status: 'no receiver' });
+      return;
+    }
+    for (const route of routes) {
+      let delay = after;
+      let lost = false;
+      for (const hop of route.hops) {
+        let d = hop.delay ? hop.delay() : 0;
+        if (hop.jitter) d += hop.jitter() * mem.random();
+        if (d > 0) delay += d;
+        if (hop.loss && mem.random() < hop.loss()) lost = true;
+      }
+      const record = this.logMessage({
+        type, values, from: leaf.path, to: route.leaf.path, sentAt: now, arriveAt: now + delay, status: lost ? 'lost' : 'in flight',
+      });
+      if (!lost) this.enqueue({ time: now + delay, kind: 'deliver', leaf: route.leaf, index: route.inbox, msg: { type, values }, record });
+    }
+  }
+
+  forward(leafIndex: number, outbox: number, after: number): void {
+    const msg = this.mem.current;
+    if (msg) this.post(leafIndex, outbox, msg.type, msg.values, after);
+  }
+
+  startTimer(leafIndex: number, timer: number, duration: number, repeat: boolean): void {
+    const leaf = this.leaves[leafIndex];
+    const slot = leaf.base + leaf.info.timers[timer].offset;
+    const V = this.mem.V;
+    if (!(duration > 0)) {
+      if (repeat || duration !== duration) {
+        V[slot] = Infinity;
+        V[slot + 1]++;
+        this.mem.events.push({
+          time: this.mem.time, source: leaf.path, kind: 'error',
+          message: `Timer "${leaf.info.timers[timer].name}" was started with a duration of ${duration}. A repeating timer needs a period greater than zero, so it was not started.`,
+        });
+        return;
+      }
+      duration = 0;
+    }
+    V[slot] = this.mem.time + duration;
+    V[slot + 1]++;
+    V[slot + 2] = repeat ? duration : 0;
+    this.enqueue({ time: V[slot], kind: 'timer', leaf, index: timer, generation: V[slot + 1] });
+  }
+
+  cancelTimer(leafIndex: number, timer: number): void {
+    const leaf = this.leaves[leafIndex];
+    const slot = leaf.base + leaf.info.timers[timer].offset;
+    this.mem.V[slot] = Infinity;
+    // Any expiry already queued for this timer now belongs to an old generation and is ignored.
+    this.mem.V[slot + 1]++;
+  }
+
+  /** Deliver every message and fire every timer that is due by `upTo`, in time order. */
+  private processEvents(upTo: number): void {
+    const mem = this.mem;
+    const V = mem.V;
+    const limit = upTo + mem.dt * 1e-9;
+    mem.major = true;
+    mem.record = true;
+    let handled = 0;
+    while (this.queue.length > 0 && this.queue[0].time <= limit) {
+      const event = this.dequeue();
+      const leaf = event.leaf;
+      mem.time = event.time;
+      if (event.kind === 'timer') {
+        const slot = leaf.base + leaf.info.timers[event.index].offset;
+        if (V[slot + 1] !== event.generation) continue;
+        const period = V[slot + 2];
+        if (period > 0) {
+          V[slot] = event.time + period;
+          this.enqueue({ time: V[slot], kind: 'timer', leaf, index: event.index, generation: event.generation });
+        } else {
+          V[slot] = Infinity;
+        }
+        this.timerLog.push({ time: event.time, source: leaf.path, timer: leaf.info.timers[event.index].name });
+        if (this.timerLog.length > MAX_MESSAGES * 2) this.timerLog.splice(0, this.timerLog.length - MAX_MESSAGES);
+        leaf.onTimer[event.index]?.();
+      } else {
+        const msg = event.msg!;
+        const handler = leaf.onMessage[event.index]?.get(msg.type.id) ?? leaf.onAny[event.index];
+        const record = event.record;
+        if (!handler) {
+          if (record) record.status = 'unhandled';
+          const key = `${leaf.path}/${msg.type.name}`;
+          if (!this.unhandledNoted.has(key)) {
+            this.unhandledNoted.add(key);
+            mem.events.push({
+              time: event.time, source: leaf.path, kind: 'event',
+              message: `received ${msg.type.name} at "${leaf.info.inboxes[event.index].name}" but has no handler for it, so it was ignored`,
+            });
+          }
+        } else {
+          if (handler.slot >= 0) for (let i = 0; i < msg.values.length; i++) V[handler.slot + i] = msg.values[i];
+          mem.current = msg;
+          handler.run();
+          mem.current = undefined;
+          if (record) record.status = 'delivered';
+        }
+        this.messageVersion++;
+      }
+      if (++handled > MAX_EVENTS_PER_STEP) {
+        this.failure = `More than ${MAX_EVENTS_PER_STEP} messages and timers were due at time ${formatTime(event.time)}. This usually means modules answer each other with no delay, or a timer restarts itself with a period of zero.`;
+        mem.events.push({ time: event.time, source: 'simulator', message: this.failure, kind: 'error' });
+        break;
+      }
+    }
+    mem.time = upTo;
+  }
+
+  /** Step until the next message is sent or arrives (for walking through an exchange). */
+  stepToNextMessage(maxSteps = 200000): number {
+    const before = this.messageVersion;
+    let steps = 0;
+    while (steps < maxSteps && this.messageVersion === before && !this.failure && !this.finished) {
+      this.step();
+      steps++;
+    }
+    return steps;
   }
 
   /** Recompute outputs for display without advancing time or triggering events. */
@@ -268,6 +554,12 @@ export class Simulation {
     const n = cont.length;
     const dt = mem.dt;
     const t0 = mem.time;
+
+    // Messages and timers that are due happen first, so this step sees their effects.
+    if (this.queue.length > 0 && this.queue[0].time <= t0 + dt * 1e-9) {
+      this.processEvents(t0);
+      if (this.failure) return;
+    }
 
     this.evaluate(true);
     this.recorder.sample(t0, V);
@@ -382,10 +674,14 @@ export class Simulation {
   /** Capture state so an edited model can continue from where this one is. */
   capture(): Snapshot {
     const V = this.mem.V;
-    const snap: Snapshot = { time: this.mem.time, states: new Map(), hidden: new Map(), overrides: new Map() };
+    const snap: Snapshot = {
+      time: this.mem.time, states: new Map(), hidden: new Map(), overrides: new Map(), texts: new Map(),
+      pending: [], messages: this.messages.slice(), timerLog: this.timerLog.slice(), messageCount: this.messageCount,
+    };
     for (const leaf of this.leaves) {
+      snap.texts.set(leaf.path, leaf.info.def.text);
       for (const s of leaf.info.states) snap.states.set(`${leaf.path}.${s.name}`, V[leaf.base + s.offset]);
-      const firstHidden = leaf.info.symbols.size;
+      const firstHidden = leaf.info.declaredSize;
       if (leaf.info.size > firstHidden || leaf.delays.length > 0) {
         snap.hidden.set(leaf.path, {
           text: leaf.info.def.text,
@@ -395,32 +691,74 @@ export class Simulation {
       }
     }
     for (const t of this.tunables) if (t.override !== undefined) snap.overrides.set(t.id, t.override);
+    for (const event of this.queue) {
+      if (event.kind !== 'deliver' || !event.msg || !event.record) continue;
+      snap.pending.push({
+        time: event.time, to: event.leaf.path, inbox: event.leaf.info.inboxes[event.index].name,
+        type: event.msg.type.name, values: event.msg.values, record: event.record,
+      });
+    }
     return snap;
   }
 
   restore(snap: Snapshot): void {
-    const V = this.mem.V;
+    const mem = this.mem;
+    const V = mem.V;
     for (const t of this.tunables) {
       const value = snap.overrides.get(t.id);
       if (value !== undefined) t.override = value;
     }
-    this.applyTunables();
+    this.reset(false);
+    mem.time = snap.time;
+    this.timeBase = snap.time;
+    this.stepsSinceBase = 0;
+    mem.step = Math.round(snap.time / mem.dt);
+    this.messages = snap.messages.slice();
+    this.timerLog = snap.timerLog.slice();
+    this.messageCount = snap.messageCount;
+
+    // Instances whose module text is unchanged carry on exactly; new or edited ones start afresh.
+    const fresh: Leaf[] = [];
+    const byPath = new Map<string, Leaf>();
     for (const leaf of this.leaves) {
+      byPath.set(leaf.path, leaf);
       for (const s of leaf.info.states) {
         const value = snap.states.get(`${leaf.path}.${s.name}`);
         if (value !== undefined) V[leaf.base + s.offset] = value;
       }
       const hidden = snap.hidden.get(leaf.path);
-      const firstHidden = leaf.info.symbols.size;
-      if (hidden && hidden.text === leaf.info.def.text && hidden.values.length === leaf.info.size - firstHidden && hidden.delays.length === leaf.delays.length) {
-        V.set(hidden.values, leaf.base + firstHidden);
-        leaf.delays.forEach((d, i) => d.restore(hidden.delays[i]));
+      const hiddenSize = leaf.info.size - leaf.info.declaredSize;
+      let same = snap.texts.get(leaf.path) === leaf.info.def.text;
+      if (same && (hiddenSize > 0 || leaf.delays.length > 0)) {
+        if (hidden && hidden.values.length === hiddenSize && hidden.delays.length === leaf.delays.length) {
+          V.set(hidden.values, leaf.base + leaf.info.declaredSize);
+          leaf.delays.forEach((d, i) => d.restore(hidden.delays[i]));
+        } else {
+          same = false;
+        }
+      }
+      if (!same) {
+        fresh.push(leaf);
+        continue;
+      }
+      // Running timers were captured with the hidden memory; put their expiries back in the queue.
+      leaf.info.timers.forEach((timer, i) => {
+        const slot = leaf.base + timer.offset;
+        if (V[slot] !== Infinity) this.enqueue({ time: V[slot], kind: 'timer', leaf, index: i, generation: V[slot + 1] });
+      });
+    }
+    for (const item of snap.pending) {
+      const leaf = byPath.get(item.to);
+      const inbox = leaf ? leaf.info.inboxes.findIndex((p) => p.name === item.inbox) : -1;
+      const type = this.msgTypes.get(item.type);
+      if (leaf && inbox >= 0 && type && type.fields.length === item.values.length) {
+        this.enqueue({ time: item.time, kind: 'deliver', leaf, index: inbox, msg: { type, values: item.values }, record: item.record });
+      } else {
+        item.record.status = 'lost';
       }
     }
-    this.mem.time = snap.time;
-    this.timeBase = snap.time;
-    this.stepsSinceBase = 0;
-    this.mem.step = Math.round(snap.time / this.mem.dt);
+    this.runStart(fresh);
+    this.messageVersion++;
     this.refresh();
   }
 }

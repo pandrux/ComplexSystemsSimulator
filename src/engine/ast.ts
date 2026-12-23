@@ -47,7 +47,13 @@ export type Stmt =
   | { type: 'next'; target: string; value: Expr; span: Span }
   | { type: 'if'; branches: { test: Expr; body: Stmt[] }[]; otherwise?: Stmt[]; span: Span }
   | { type: 'when'; test: Expr; body: Stmt[]; span: Span }
-  | { type: 'emit'; message: string; value?: Expr; span: Span };
+  | { type: 'emit'; message: string; value?: Expr; span: Span }
+  /** Send a new message, or (with `forward`) pass on the one being handled. */
+  | { type: 'send'; message?: string; messageSpan: Span; args: UseArg[]; forward?: string; port: string; portSpan: Span; after?: Expr; span: Span }
+  /** Change a state immediately. Only inside an `on ...` handler. */
+  | { type: 'set'; target: string; value: Expr; span: Span }
+  | { type: 'startTimer'; timer: string; duration: Expr; repeat: boolean; span: Span }
+  | { type: 'cancelTimer'; timer: string; span: Span };
 
 // --------------------------------------------------------------- declarations
 
@@ -66,12 +72,45 @@ export interface Decl {
   span: Span;
 }
 
+/** A port that messages arrive at (inbox) or leave from (outbox). */
+export interface PortDecl {
+  kind: 'inbox' | 'outbox';
+  name: string;
+  doc?: string;
+  span: Span;
+}
+
+export interface TimerDecl {
+  name: string;
+  doc?: string;
+  span: Span;
+}
+
+/** Code that runs when something happens: a message arrives, a timer runs out, or the run starts. */
+export interface Handler {
+  kind: 'message' | 'timer' | 'start';
+  /** Message type name, or "any". */
+  message?: string;
+  messageSpan?: Span;
+  /** Inbox the message arrives at. May be left out when the module has exactly one. */
+  port?: string;
+  portSpan?: Span;
+  /** Name the message's fields are read through, e.g. msg.aspect. */
+  binding: string;
+  timer?: string;
+  body: Stmt[];
+  span: Span;
+}
+
 export interface ModuleDef {
   type: 'module';
   name: string;
   about?: string;
   category?: string;
   decls: Decl[];
+  ports: PortDecl[];
+  timers: TimerDecl[];
+  handlers: Handler[];
   body: Stmt[];
   span: Span;
   nameSpan: Span;
@@ -98,6 +137,8 @@ export interface UseStmt {
 export interface ConnectStmt {
   from: Expr;
   to: { path: string[]; span: Span };
+  /** Link properties of a message connection: delay, jitter, loss. */
+  props: UseArg[];
   span: Span;
 }
 
@@ -134,6 +175,8 @@ export interface SystemDef {
   settings: SystemSettings;
   /** params, inputs and outputs of the system itself */
   decls: Decl[];
+  /** message ports of the system itself */
+  ports: PortDecl[];
   uses: UseStmt[];
   connects: ConnectStmt[];
   charts: ChartStmt[];
@@ -142,4 +185,34 @@ export interface SystemDef {
   text: string;
 }
 
-export type Definition = ModuleDef | SystemDef;
+// ------------------------------------------------------------ messages, enums
+
+export interface MessageField {
+  name: string;
+  /** Name of an enum whose member names label this field's values. */
+  enumName?: string;
+  span: Span;
+}
+
+/** A kind of message that modules can send to each other. */
+export interface MessageDef {
+  type: 'message';
+  name: string;
+  about?: string;
+  fields: MessageField[];
+  span: Span;
+  nameSpan: Span;
+  text: string;
+}
+
+/** Named whole-number values: `enum Aspect: Stop, Approach, Clear` gives Aspect.Stop = 0, ... */
+export interface EnumDef {
+  type: 'enum';
+  name: string;
+  members: string[];
+  span: Span;
+  nameSpan: Span;
+  text: string;
+}
+
+export type Definition = ModuleDef | SystemDef | MessageDef | EnumDef;

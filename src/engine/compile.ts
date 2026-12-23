@@ -4,7 +4,7 @@
 
 import type { Expr, Span, Stmt } from './ast';
 import { INTRINSICS, PURE, isIntrinsic, isPure } from './builtins';
-import type { DelayLine, Mem } from './memory';
+import type { DelayLine, Mem, MsgType } from './memory';
 
 export type Num = () => number;
 export type Action = () => void;
@@ -13,9 +13,19 @@ export interface CompileEnv {
   mem: Mem;
   /** Slot holding the value of a name, or undefined when the name is unknown here. */
   slotOf(name: string): number | undefined;
+  /** Value of a named constant such as Aspect.Stop, when the path is one. */
+  constOf?(path: string[]): number | undefined;
+  /** True while compiling an "on ..." handler, which runs at a moment rather than every step. */
+  inHandler?: boolean;
   /** Memory available to `when` and memory functions. Absent in constant contexts. */
   instance?: {
     path: string;
+    /** Position of this instance among all instances of the simulation. */
+    index: number;
+    /** First memory slot of a timer, and its position among the module's timers. */
+    timer(name: string): { slot: number; index: number } | undefined;
+    outbox(name: string): number;
+    messageType(name: string): MsgType | undefined;
     hiddenSlot(node: object): number;
     delayLine(node: object): DelayLine;
     /** Called once per continuous hidden state (integral, smooth). */
@@ -37,6 +47,8 @@ export function compileExpr(expr: Expr, env: CompileEnv): Num {
       return () => value;
     }
     case 'ref': {
+      const constant = env.constOf?.(expr.path);
+      if (constant !== undefined) return () => constant;
       const name = expr.path.join('.');
       if (name === 'time' || name === 't') return () => mem.time;
       if (name === 'dt') return () => mem.dt;
@@ -90,6 +102,19 @@ function compileCall(expr: Extract<Expr, { type: 'call' }>, env: CompileEnv): Nu
   const mem = env.mem;
   const V = mem.V;
   const R = mem.R;
+  if (expr.name === 'remaining' || expr.name === 'running') {
+    const arg = expr.args[0];
+    const timer = env.instance && arg?.type === 'ref' ? env.instance.timer(arg.path[0]) : undefined;
+    if (!timer) {
+      env.error(`${expr.name}() takes the name of a timer.`, expr.span);
+      return () => NaN;
+    }
+    const slot = timer.slot;
+    return expr.name === 'running'
+      ? () => (V[slot] === Infinity ? 0 : 1)
+      : () => (V[slot] === Infinity ? 0 : Math.max(0, V[slot] - mem.time));
+  }
+
   const args = expr.args.map((a) => compileExpr(a, env));
 
   if (isPure(expr.name)) {
@@ -202,8 +227,19 @@ function compileCall(expr: Extract<Expr, { type: 'call' }>, env: CompileEnv): Nu
     }
     case 'random':
     case 'normal': {
-      const h = inst.hiddenSlot(expr);
       const gaussian = expr.name === 'normal';
+      if (env.inHandler) {
+        // In a handler every call is a fresh draw: there is no "step" to hold it over.
+        const fresh = gaussian ? () => mem.gaussian() : () => mem.random();
+        if (args.length === 0) return fresh;
+        if (args.length === 1) {
+          const [a] = args;
+          return gaussian ? () => a() + fresh() : () => a() * fresh();
+        }
+        const [a, b] = args;
+        return gaussian ? () => a() + b() * fresh() : () => { const lo = a(); return lo + (b() - lo) * fresh(); };
+      }
+      const h = inst.hiddenSlot(expr);
       inst.onReset(() => { V[h + 1] = -1; });
       const draw = () => {
         if (V[h + 1] !== mem.step) {
@@ -286,6 +322,49 @@ function compileStatement(stmt: Stmt, env: StatementEnv): Action {
           mem.events.push({ time: mem.time, source, message, value: value ? value() : undefined, kind: 'event' });
         }
       };
+    }
+    case 'set': {
+      const slot = env.targetSlot(stmt.target);
+      const value = compileExpr(stmt.value, env);
+      return () => { V[slot] = value(); };
+    }
+    case 'send': {
+      const leaf = env.instance.index;
+      const outbox = env.instance.outbox(stmt.port);
+      const after = stmt.after ? compileExpr(stmt.after, env) : undefined;
+      if (stmt.forward !== undefined) {
+        return () => {
+          if (mem.major && mem.record) mem.host?.forward(leaf, outbox, after ? Math.max(0, after()) : 0);
+        };
+      }
+      const type = env.instance.messageType(stmt.message ?? '');
+      if (!type) {
+        env.error(`There is no message named "${stmt.message}".`, stmt.messageSpan);
+        return () => {};
+      }
+      // One closure per field, in the message's own field order; unset fields are 0.
+      const fields = type.fields.map((f) => {
+        const arg = stmt.args.find((a) => a.name === f.name);
+        return arg ? compileExpr(arg.value, env) : undefined;
+      });
+      return () => {
+        if (!(mem.major && mem.record)) return;
+        const values = new Array<number>(fields.length);
+        for (let i = 0; i < fields.length; i++) values[i] = fields[i] ? fields[i]!() : 0;
+        mem.host?.post(leaf, outbox, type, values, after ? Math.max(0, after()) : 0);
+      };
+    }
+    case 'startTimer': {
+      const leaf = env.instance.index;
+      const timer = env.instance.timer(stmt.timer)?.index ?? 0;
+      const duration = compileExpr(stmt.duration, env);
+      const repeat = stmt.repeat;
+      return () => { if (mem.major && mem.record) mem.host?.startTimer(leaf, timer, duration(), repeat); };
+    }
+    case 'cancelTimer': {
+      const leaf = env.instance.index;
+      const timer = env.instance.timer(stmt.timer)?.index ?? 0;
+      return () => { if (mem.major && mem.record) mem.host?.cancelTimer(leaf, timer); };
     }
     case 'when': {
       const h = env.instance.hiddenSlot(stmt);

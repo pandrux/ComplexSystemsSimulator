@@ -1,6 +1,6 @@
 import type {
-  BinaryOp, ChartSeries, ChartStmt, ConnectStmt, Decl, DeclKind, Definition, Diagnostic, Expr,
-  ModuleDef, Span, Stmt, SystemDef, UseArg, UseStmt,
+  BinaryOp, ChartSeries, ChartStmt, ConnectStmt, Decl, DeclKind, Definition, Diagnostic, EnumDef, Expr,
+  Handler, MessageDef, MessageField, ModuleDef, PortDecl, Span, Stmt, SystemDef, UseArg, UseStmt,
 } from './ast';
 import { tokenize, type Token } from './lexer';
 
@@ -140,7 +140,9 @@ class Parser {
       try {
         if (this.isWord('module')) defs.push(this.parseModule());
         else if (this.isWord('system')) defs.push(this.parseSystem());
-        else this.fail(`Expected "module" or "system" to start a definition, but found ${this.describe(this.peek())}.`);
+        else if (this.isWord('message')) defs.push(this.parseMessage());
+        else if (this.isWord('enum')) defs.push(this.parseEnum());
+        else this.fail(`Expected "module", "system", "message" or "enum" to start a definition, but found ${this.describe(this.peek())}.`);
       } catch (err) {
         this.report(err);
         this.skipLine();
@@ -151,7 +153,52 @@ class Parser {
   }
 
   private atDefinitionBoundary(): boolean {
-    return this.peek().kind === 'eof' || this.isWord('module') || this.isWord('system');
+    if (this.peek().kind === 'eof' || this.isWord('module') || this.isWord('system')) return true;
+    // "message Name" and "enum Name" start a definition; "message = 1" is an ordinary statement.
+    return (this.isWord('message') || this.isWord('enum')) && this.peek(1).kind === 'ident';
+  }
+
+  // ----------------------------------------------------------- message, enum
+
+  private parseMessage(): MessageDef {
+    const start = this.advance();
+    const nameTok = this.expectName('a message name');
+    this.current = nameTok.text;
+    const fields: MessageField[] = [];
+    if (this.matchOp('(')) {
+      if (!this.isOp(')')) {
+        do {
+          const field = this.expectName('a field name');
+          const item: MessageField = { name: field.text, span: field.span };
+          if (this.matchOp(':')) item.enumName = this.expectName('the name of an enum').text;
+          if (fields.some((f) => f.name === item.name)) this.fail(`Field "${item.name}" is listed twice.`, field);
+          fields.push(item);
+        } while (this.matchOp(','));
+      }
+      this.expectOp(')', 'to close the list of fields');
+    }
+    const about = this.peek().kind === 'str' ? this.advance().text : undefined;
+    this.endOfStatement();
+    const span = this.spanFrom(start.span);
+    this.current = '';
+    return { type: 'message', name: nameTok.text, about, fields, span, nameSpan: nameTok.span, text: this.source.slice(span.offset, span.offset + span.length) };
+  }
+
+  private parseEnum(): EnumDef {
+    const start = this.advance();
+    const nameTok = this.expectName('an enum name');
+    this.current = nameTok.text;
+    this.expectOp(':', 'after the enum name (for example: enum Aspect: Stop, Approach, Clear)');
+    const members: string[] = [];
+    do {
+      const member = this.expectName('a value name');
+      if (members.includes(member.text)) this.fail(`"${member.text}" is listed twice.`, member);
+      members.push(member.text);
+    } while (this.matchOp(','));
+    this.endOfStatement();
+    const span = this.spanFrom(start.span);
+    this.current = '';
+    return { type: 'enum', name: nameTok.text, members, span, nameSpan: nameTok.span, text: this.source.slice(span.offset, span.offset + span.length) };
   }
 
   private closeDefinition(kind: string, name: string, start: Token): void {
@@ -177,7 +224,8 @@ class Parser {
     const nameTok = this.expectName('a module name');
     this.current = nameTok.text;
     const def: ModuleDef = {
-      type: 'module', name: nameTok.text, decls: [], body: [], span: start.span, nameSpan: nameTok.span, text: '',
+      type: 'module', name: nameTok.text, decls: [], ports: [], timers: [], handlers: [], body: [],
+      span: start.span, nameSpan: nameTok.span, text: '',
     };
     this.endOfStatement();
     this.skipNewlines();
@@ -200,6 +248,17 @@ class Parser {
           }
           def.decls.push(decl);
           this.endOfStatement();
+        } else if (this.isPortStart()) {
+          def.ports.push(this.parsePort());
+          this.endOfStatement();
+        } else if (this.isWord('timer') && this.peek(1).kind === 'ident' && !this.isOp('=', 2)) {
+          this.advance();
+          const name = this.expectName('a name for this timer');
+          const doc = this.peek().kind === 'str' ? this.advance().text : undefined;
+          def.timers.push({ name: name.text, doc, span: name.span });
+          this.endOfStatement();
+        } else if (this.isWord('on') && this.peek(1).kind === 'ident') {
+          def.handlers.push(this.parseHandler());
         } else if (this.isWord('use') || this.isWord('connect')) {
           this.fail(`"${this.peek().text}" belongs in a system, not in a module. A module describes one function; a system wires modules together.`);
         } else {
@@ -216,6 +275,50 @@ class Parser {
     def.text = this.source.slice(def.span.offset, def.span.offset + def.span.length);
     this.current = '';
     return def;
+  }
+
+  private isPortStart(): boolean {
+    return (this.isWord('inbox') || this.isWord('outbox')) && this.peek(1).kind === 'ident';
+  }
+
+  private parsePort(): PortDecl {
+    const kind = this.advance().text as 'inbox' | 'outbox';
+    const name = this.expectName(`a name for this ${kind}`);
+    const doc = this.peek().kind === 'str' ? this.advance().text : undefined;
+    return { kind, name: name.text, doc, span: name.span };
+  }
+
+  /**
+   * on start then ... end
+   * on timer <name> then ... end
+   * on <Message | any> [from <inbox>] [as <name>] then ... end
+   */
+  private parseHandler(): Handler {
+    const start = this.advance();
+    const what = this.advance();
+    const handler: Handler = { kind: 'message', binding: 'msg', body: [], span: start.span };
+    if (what.text === 'start' && this.isWord('then')) {
+      handler.kind = 'start';
+    } else if (what.text === 'timer' && this.peek().kind === 'ident' && !this.isWord('then') && !this.isWord('from') && !this.isWord('as')) {
+      handler.kind = 'timer';
+      handler.timer = this.expectName('the name of a timer').text;
+    } else {
+      if (RESERVED.has(what.text)) this.fail(`Expected a message name, "any", "timer" or "start" after "on", but found "${what.text}".`, what);
+      handler.message = what.text;
+      handler.messageSpan = what.span;
+      if (this.matchWord('from')) {
+        const port = this.expectName('the name of an inbox');
+        handler.port = port.text;
+        handler.portSpan = port.span;
+      }
+      if (this.matchWord('as')) handler.binding = this.expectName('a name for the message').text;
+    }
+    this.expectWord('then', 'to begin what happens (on ... then ... end)');
+    this.endOfStatement();
+    handler.body = this.parseBlock(['end'], start, 'on');
+    this.expectWord('end', 'to close the "on" block');
+    this.endOfStatement();
+    return handler;
   }
 
   private isDeclStart(): boolean {
@@ -327,6 +430,35 @@ class Parser {
 
     if (RESERVED.has(tok.text)) this.fail(`Unexpected "${tok.text}" at the start of a statement.`);
 
+    // These words only act as keywords in the positions below, so they stay usable as names.
+    const second = this.peek(1);
+    if (tok.text === 'send' && second.kind === 'ident') return this.parseSend();
+    if (tok.text === 'set' && second.kind === 'ident' && this.isOp('=', 2)) {
+      this.advance();
+      const name = this.expectName('the name of a state');
+      this.advance();
+      const value = this.parseExpr();
+      this.endOfStatement();
+      return { type: 'set', target: name.text, value, span: name.span };
+    }
+    if (tok.text === 'start' && second.kind === 'ident' && (this.isWord('for', 2) || this.isWord('every', 2))) {
+      this.advance();
+      const name = this.advance();
+      const repeat = this.advance().text === 'every';
+      const duration = this.parseExpr();
+      this.endOfStatement();
+      return { type: 'startTimer', timer: name.text, duration, repeat, span: name.span };
+    }
+    if (tok.text === 'start' && second.kind === 'ident' && (this.peek(2).kind === 'nl' || this.peek(2).kind === 'eof')) {
+      this.fail(`Say how long the timer runs: "start ${second.text} for 10" (once) or "start ${second.text} every 10" (repeating).`);
+    }
+    if (tok.text === 'cancel' && second.kind === 'ident' && (this.peek(2).kind === 'nl' || this.peek(2).kind === 'eof')) {
+      this.advance();
+      const name = this.advance();
+      this.endOfStatement();
+      return { type: 'cancelTimer', timer: name.text, span: name.span };
+    }
+
     // x = expr   or   x' = expr  (shorthand for `rate x = expr`)
     const name = this.advance();
     if (this.matchOp("'")) {
@@ -342,6 +474,37 @@ class Parser {
     const value = this.parseExpr();
     this.endOfStatement();
     return { type: 'assign', target: name.text, value, span: name.span };
+  }
+
+  /**
+   * send <Message>(field = value, ...) to <outbox> [after <delay>]
+   * send <name> to <outbox> [after <delay>]      (passes on the message being handled)
+   */
+  private parseSend(): Stmt {
+    const start = this.advance();
+    const what = this.expectName('a message name');
+    const args: UseArg[] = [];
+    let forward: string | undefined;
+    if (this.matchOp('(')) {
+      if (!this.isOp(')')) {
+        do {
+          const name = this.expectName('a field name');
+          this.expectOp('=', `after "${name.text}" (fields are written as name = value)`);
+          args.push({ name: name.text, value: this.parseExpr(), span: name.span });
+        } while (this.matchOp(','));
+      }
+      this.expectOp(')', 'to close the fields of the message');
+    } else if (this.isWord('to') && /^[a-z_]/.test(what.text)) {
+      forward = what.text;
+    }
+    this.expectWord('to', `to say which outbox the message leaves from (send ${what.text} to <outbox>)`);
+    const port = this.expectName('the name of an outbox');
+    const after = this.matchWord('after') ? this.parseExpr() : undefined;
+    this.endOfStatement();
+    return {
+      type: 'send', message: forward ? undefined : what.text, messageSpan: what.span, args, forward,
+      port: port.text, portSpan: port.span, after, span: start.span,
+    };
   }
 
   // -------------------------------------------------------------- expressions
@@ -479,7 +642,7 @@ class Parser {
     const nameTok = this.expectName('a system name');
     this.current = nameTok.text;
     const def: SystemDef = {
-      type: 'system', name: nameTok.text, settings: {}, decls: [], uses: [], connects: [], charts: [],
+      type: 'system', name: nameTok.text, settings: {}, decls: [], ports: [], uses: [], connects: [], charts: [],
       span: start.span, nameSpan: nameTok.span, text: '',
     };
     this.endOfStatement();
@@ -583,6 +746,10 @@ class Parser {
       def.decls.push(decl);
       return this.endOfStatement();
     }
+    if (this.isPortStart()) {
+      def.ports.push(this.parsePort());
+      return this.endOfStatement();
+    }
     if (tok.text === 'state') {
       this.fail('A system has no state of its own. Put state inside a module and use that module here.');
     }
@@ -594,21 +761,34 @@ class Parser {
       this.advance();
       const from = this.parseExpr();
       this.expectOp('->', 'between the source and the input it feeds (connect source -> target)');
+      const added: ConnectStmt[] = [];
       do {
         const to = this.parsePath('the input to connect to');
-        const stmt: ConnectStmt = { from, to, span: this.spanFrom(tok.span) };
-        def.connects.push(stmt);
+        added.push({ from, to, props: [], span: this.spanFrom(tok.span) });
       } while (this.matchOp(','));
+      if (this.matchWord('with')) {
+        const props: UseArg[] = [];
+        do {
+          const name = this.expectName('a link setting (delay, jitter or loss)');
+          this.expectOp('=', `after "${name.text}"`);
+          props.push({ name: name.text, value: this.parseExpr(), span: name.span });
+        } while (this.matchOp(','));
+        for (const stmt of added) stmt.props = props;
+      }
+      def.connects.push(...added);
       return this.endOfStatement();
     }
     if (tok.text === 'chart' || tok.text === 'phase' || tok.text === 'watch') {
       def.charts.push(this.parseChart());
       return this.endOfStatement();
     }
-    if (['let', 'rate', 'next', 'if', 'when', 'emit'].includes(tok.text) || this.isOp('=', 1)) {
+    if (tok.text === 'on' && this.peek(1).kind === 'ident') {
+      this.fail('"on ..." handlers belong in a module. A system only wires modules together.');
+    }
+    if (['let', 'rate', 'next', 'if', 'when', 'emit', 'send'].includes(tok.text) || this.isOp('=', 1)) {
       this.fail('Behaviour statements belong in a module. In a system, use "use", "connect", "chart" and the settings (timestep, method, speed, seed, window, stop at).');
     }
-    this.fail(`Unexpected "${tok.text}" in a system. Expected use, connect, chart, phase, watch, param, input, output or a setting.`);
+    this.fail(`Unexpected "${tok.text}" in a system. Expected use, connect, chart, phase, watch, param, input, output, inbox, outbox or a setting.`);
   }
 
   private parseUse(): UseStmt {

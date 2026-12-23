@@ -1,12 +1,27 @@
-import type { Decl, Diagnostic, Expr, ModuleDef, Span, Stmt } from './ast';
+import type { Decl, Diagnostic, EnumDef, Expr, Handler, MessageDef, ModuleDef, Span, Stmt } from './ast';
 import { INTRINSICS, PURE, isIntrinsic, isPure } from './builtins';
 
-export type SymbolKind = 'input' | 'output' | 'param' | 'state' | 'local';
+export type SymbolKind = 'input' | 'output' | 'param' | 'state' | 'local' | 'inbox' | 'outbox' | 'timer';
+
+/** Message types and enums a module may refer to. */
+export interface Types {
+  messages: ReadonlyMap<string, MessageDef>;
+  enums: ReadonlyMap<string, EnumDef>;
+}
+
+export const NO_TYPES: Types = { messages: new Map(), enums: new Map() };
+
+/** Memory slots each timer uses: expiry time, generation, repeat period. */
+export const TIMER_SLOTS = 3;
+export const TIMER_FUNCTIONS = new Set(['remaining', 'running']);
 
 export interface SymbolInfo {
   kind: SymbolKind;
   name: string;
-  /** Slot offset inside the instance's memory block. */
+  /**
+   * Slot offset inside the instance's memory block. For an inbox or outbox it is
+   * the port's position among the module's inboxes or outboxes instead.
+   */
   offset: number;
   decl?: Decl;
 }
@@ -19,6 +34,14 @@ export interface ModuleInfo {
   outputs: SymbolInfo[];
   params: SymbolInfo[];
   states: SymbolInfo[];
+  inboxes: SymbolInfo[];
+  outboxes: SymbolInfo[];
+  timers: SymbolInfo[];
+  /** Inbox each message handler listens on. */
+  handlerPort: Map<Handler, number>;
+  types: Types;
+  /** Slots used by declared names and "let" values; hidden memory starts here. */
+  declaredSize: number;
   /** Total number of memory slots an instance needs. */
   size: number;
   /** Offset of the hidden memory of each `when` statement and memory-function call. */
@@ -93,6 +116,16 @@ function editDistance(a: string, b: string): number {
 
 export { suggest };
 
+/** Where an expression or statement appears. */
+interface Scope {
+  /** True inside an "on ..." handler, which runs when its event happens rather than every step. */
+  inHandler: boolean;
+  /** The message being handled, and the name its fields are read through. */
+  binding?: { name: string; message?: MessageDef };
+}
+
+const BODY: Scope = { inHandler: false };
+
 interface Flow {
   /** For each output/local: the inputs it currently depends on within the step. */
   deps: Map<string, ReadonlySet<string>>;
@@ -102,13 +135,14 @@ interface Flow {
 
 const cloneFlow = (f: Flow): Flow => ({ deps: new Map(f.deps), assigned: new Set(f.assigned) });
 
-export function analyzeModule(def: ModuleDef): ModuleInfo {
+export function analyzeModule(def: ModuleDef, types: Types = NO_TYPES): ModuleInfo {
   const diagnostics: Diagnostic[] = [];
   const error = (message: string, span: Span) => diagnostics.push({ severity: 'error', message, span, def: def.name });
   const warn = (message: string, span: Span) => diagnostics.push({ severity: 'warning', message, span, def: def.name });
 
   const info: ModuleInfo = {
     def, symbols: new Map(), inputs: [], outputs: [], params: [], states: [],
+    inboxes: [], outboxes: [], timers: [], handlerPort: new Map(), types, declaredSize: 0,
     size: 0, hidden: new Map(), delays: new Map(), delayCount: 0,
     feedthrough: new Set(), stages: [], outputStage: new Map(), hasUpdates: false, diagnostics, ok: true,
   };
@@ -119,11 +153,22 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
       error(`"${name}" is already declared as ${article(existing.kind)}. Names must be unique inside a module.`, span);
       return undefined;
     }
-    if (isPure(name) || isIntrinsic(name)) {
+    if (isPure(name) || isIntrinsic(name) || TIMER_FUNCTIONS.has(name)) {
       error(`"${name}" is the name of a built-in function. Pick a different name.`, span);
       return undefined;
     }
-    const sym: SymbolInfo = { kind, name, offset: info.size++, decl };
+    if (types.enums.has(name)) {
+      error(`"${name}" is the name of an enum. Pick a different name.`, span);
+      return undefined;
+    }
+    const sym: SymbolInfo = { kind, name, offset: 0, decl };
+    if (kind === 'inbox') sym.offset = info.inboxes.push(sym) - 1;
+    else if (kind === 'outbox') sym.offset = info.outboxes.push(sym) - 1;
+    else if (kind === 'timer') {
+      sym.offset = info.size;
+      info.size += TIMER_SLOTS;
+      info.timers.push(sym);
+    } else sym.offset = info.size++;
     info.symbols.set(name, sym);
     if (kind === 'input') info.inputs.push(sym);
     else if (kind === 'output') info.outputs.push(sym);
@@ -137,7 +182,7 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
   for (const decl of def.decls) {
     const allowed = new Set(paramsSoFar);
     for (const expr of [decl.init, decl.min, decl.max]) {
-      if (expr) checkConstant(expr, allowed, decl, error);
+      if (expr) checkConstant(expr, allowed, decl, error, types.enums);
     }
     if (declare(decl.kind, decl.name, decl.span, decl) && decl.kind === 'param') paramsSoFar.add(decl.name);
     if (decl.kind === 'output' && (decl.min || decl.max)) warn('A range ("from ... to ...") only has an effect on params and inputs.', decl.span);
@@ -156,20 +201,52 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
     }
   };
   collectLocals(def.body);
+  for (const h of def.handlers) collectLocals(h.body);
+  info.declaredSize = info.size;
+  for (const port of def.ports) declare(port.kind, port.name, port.span);
+  for (const timer of def.timers) declare('timer', timer.name, timer.span);
 
   // ---- behaviour ------------------------------------------------------------
-  const exprDeps = (expr: Expr, flow: Flow): ReadonlySet<string> => {
+  const exprDeps = (expr: Expr, flow: Flow, scope: Scope = BODY): ReadonlySet<string> => {
     switch (expr.type) {
       case 'num':
         return EMPTY;
       case 'ref': {
         if (expr.path.length > 1) {
-          error(`"${expr.path.join('.')}" refers to another module. A module can only use its own inputs, params and state; bring outside signals in through an input.`, expr.span);
+          const [head, member] = expr.path;
+          if (expr.path.length === 2 && scope.binding?.name === head) {
+            const message = scope.binding.message;
+            if (!message) error(`An "on any" handler does not know which fields the message has, so "${head}.${member}" cannot be read. Handle a named message to read its fields.`, expr.span);
+            else if (!message.fields.some((f) => f.name === member)) {
+              const names = message.fields.map((f) => f.name);
+              error(`Message "${message.name}" has no field named "${member}".${suggest(member, names)}${names.length ? ` Its fields: ${names.join(', ')}.` : ' It has no fields.'}`, expr.span);
+            }
+            return EMPTY;
+          }
+          const enumDef = expr.path.length === 2 ? types.enums.get(head) : undefined;
+          if (enumDef) {
+            if (!enumDef.members.includes(member)) error(`Enum "${head}" has no value named "${member}".${suggest(member, enumDef.members)} Its values: ${enumDef.members.join(', ')}.`, expr.span);
+            return EMPTY;
+          }
+          error(`"${expr.path.join('.')}" refers to another module. A module can only use its own inputs, params and state; bring outside signals in through an input or a message.`, expr.span);
           return EMPTY;
         }
         const name = expr.path[0];
         if (BUILTIN_VALUES.has(name)) return EMPTY;
+        if (scope.binding?.name === name) {
+          error(`"${name}" is the message being handled. Read one of its fields, such as "${name}.${scope.binding.message?.fields[0]?.name ?? 'field'}".`, expr.span);
+          return EMPTY;
+        }
         const sym = info.symbols.get(name);
+        if (sym && (sym.kind === 'inbox' || sym.kind === 'outbox' || sym.kind === 'timer')) {
+          error(
+            sym.kind === 'timer'
+              ? `"${name}" is a timer, not a value. Use remaining(${name}) for the time it has left, or running(${name}).`
+              : `"${name}" is ${article(sym.kind)}, not a value. Messages are read in an "on <Message> from ${name}" handler.`,
+            expr.span,
+          );
+          return EMPTY;
+        }
         if (!sym) {
           const hint = isPure(name) || isIntrinsic(name) ? ` "${name}" is a function; call it with parentheses.` : suggest(name, info.symbols.keys());
           error(`Unknown name "${name}".${hint}`, expr.span);
@@ -190,17 +267,32 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
         return EMPTY;
       }
       case 'unary':
-        return exprDeps(expr.arg, flow);
+        return exprDeps(expr.arg, flow, scope);
       case 'binary':
-        return union(exprDeps(expr.left, flow), exprDeps(expr.right, flow));
+        return union(exprDeps(expr.left, flow, scope), exprDeps(expr.right, flow, scope));
       case 'cond':
-        return union(union(exprDeps(expr.test, flow), exprDeps(expr.then, flow)), exprDeps(expr.otherwise, flow));
+        return union(union(exprDeps(expr.test, flow, scope), exprDeps(expr.then, flow, scope)), exprDeps(expr.otherwise, flow, scope));
       case 'call': {
-        const argDeps = expr.args.map((a) => exprDeps(a, flow));
+        if (TIMER_FUNCTIONS.has(expr.name)) {
+          const arg = expr.args[0];
+          const sym = expr.args.length === 1 && arg.type === 'ref' && arg.path.length === 1 ? info.symbols.get(arg.path[0]) : undefined;
+          if (!sym || sym.kind !== 'timer') {
+            error(`${expr.name}() takes the name of a timer declared in this module, for example ${expr.name}(${info.timers[0]?.name ?? 'watchdog'}).`, expr.span);
+          }
+          return EMPTY;
+        }
+        const argDeps = expr.args.map((a) => exprDeps(a, flow, scope));
         const all = argDeps.reduce<ReadonlySet<string>>(union, EMPTY);
         if (isIntrinsic(expr.name)) {
           const fn = INTRINSICS[expr.name];
           checkArity(expr.name, expr.args.length, fn.min, fn.max, fn.signature, expr.span, error);
+          if (scope.inHandler) {
+            // A handler runs at a moment, not over time, so only the random functions make sense in it.
+            if (expr.name !== 'random' && expr.name !== 'normal') {
+              error(`${expr.name}() follows a signal over time and cannot be used inside an "on" handler. Compute it in the module's main behaviour and read the result here.`, expr.span);
+            }
+            return EMPTY;
+          }
           if (fn.updates) info.hasUpdates = true;
           if (expr.name === 'delay') info.delays.set(expr, info.delayCount++);
           else {
@@ -218,7 +310,7 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
           }
           return all;
         }
-        error(`Unknown function "${expr.name}".${suggest(expr.name, [...Object.keys(PURE), ...Object.keys(INTRINSICS)])}`, expr.span);
+        error(`Unknown function "${expr.name}".${suggest(expr.name, [...Object.keys(PURE), ...Object.keys(INTRINSICS), ...TIMER_FUNCTIONS])}`, expr.span);
         return all;
       }
     }
@@ -226,19 +318,34 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
 
   const assignedStates = new Set<string>();
 
-  const walk = (stmts: Stmt[], flow: Flow, control: ReadonlySet<string>) => {
+  const timerNamed = (name: string, span: Span): boolean => {
+    const sym = info.symbols.get(name);
+    if (sym?.kind === 'timer') return true;
+    const names = info.timers.map((t) => t.name);
+    error(`"${name}" is not a timer of this module. Declare it with "timer ${name}".${suggest(name, names)}`, span);
+    return false;
+  };
+
+  const walk = (stmts: Stmt[], flow: Flow, control: ReadonlySet<string>, scope: Scope = BODY) => {
     for (const s of stmts) {
       switch (s.type) {
         case 'let':
         case 'assign': {
           const name = s.type === 'let' ? s.name : s.target;
-          const deps = union(exprDeps(s.value, flow), control);
+          const deps = union(exprDeps(s.value, flow, scope), control);
           const sym = info.symbols.get(name);
           if (!sym) {
             error(`Unknown name "${name}". Declare it as an output, or use "let ${name} = ..." for a temporary value.${suggest(name, info.symbols.keys())}`, s.span);
           } else if (sym.kind === 'state') {
-            error(`"${name}" is a state. Change it with "rate ${name} = ..." (continuous change per time unit) or "next ${name} = ..." (value for the next step).`, s.span);
-          } else if (sym.kind === 'input' || sym.kind === 'param') {
+            error(
+              scope.inHandler
+                ? `"${name}" is a state. Inside an "on" handler, change it with "set ${name} = ...".`
+                : `"${name}" is a state. Change it with "rate ${name} = ..." (continuous change per time unit) or "next ${name} = ..." (value for the next step).`,
+              s.span,
+            );
+          } else if (sym.kind === 'output' && scope.inHandler) {
+            error(`Output "${name}" is computed every step by the module's main behaviour and cannot be assigned in an "on" handler. Keep the value in a state ("set ...") and define the output from that state.`, s.span);
+          } else if (sym.kind !== 'output' && sym.kind !== 'local') {
             error(`"${name}" is ${article(sym.kind)} and cannot be assigned. Only outputs and "let" values can be assigned.`, s.span);
           } else {
             flow.deps.set(name, deps);
@@ -248,9 +355,11 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
         }
         case 'rate':
         case 'next': {
-          exprDeps(s.value, flow);
+          exprDeps(s.value, flow, scope);
           const sym = info.symbols.get(s.target);
-          if (!sym || sym.kind !== 'state') {
+          if (scope.inHandler) {
+            error(`"${s.type}" describes change over time and cannot be used inside an "on" handler. Use "set ${s.target} = ..." to change the state right away.`, s.span);
+          } else if (!sym || sym.kind !== 'state') {
             error(`"${s.type} ${s.target}" needs "${s.target}" to be declared as a state (state ${s.target} = <initial value>).`, s.span);
           } else {
             assignedStates.add(s.target);
@@ -259,10 +368,70 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
           break;
         }
         case 'emit':
-          if (s.value) exprDeps(s.value, flow);
-          info.hasUpdates = true;
+          if (s.value) exprDeps(s.value, flow, scope);
+          if (!scope.inHandler) info.hasUpdates = true;
+          break;
+        case 'set': {
+          exprDeps(s.value, flow, scope);
+          const sym = info.symbols.get(s.target);
+          if (!scope.inHandler) {
+            error(`"set" changes a state at the moment something happens, so it belongs inside an "on" handler. In the main behaviour use "next ${s.target} = ..." or "rate ${s.target} = ...".`, s.span);
+          } else if (!sym || sym.kind !== 'state') {
+            error(`"set ${s.target}" needs "${s.target}" to be declared as a state (state ${s.target} = <initial value>).${suggest(s.target, info.states.map((x) => x.name))}`, s.span);
+          } else {
+            assignedStates.add(s.target);
+          }
+          break;
+        }
+        case 'send': {
+          for (const arg of s.args) exprDeps(arg.value, flow, scope);
+          if (s.after) exprDeps(s.after, flow, scope);
+          if (!scope.inHandler) info.hasUpdates = true;
+          const port = info.symbols.get(s.port);
+          if (!port || port.kind !== 'outbox') {
+            const names = info.outboxes.map((o) => o.name);
+            error(`"${s.port}" is not an outbox of this module. Declare it with "outbox ${s.port}".${suggest(s.port, names)}`, s.portSpan);
+          }
+          if (s.forward !== undefined) {
+            if (scope.binding?.name !== s.forward) {
+              error(
+                scope.binding
+                  ? `"${s.forward}" is not the message being handled (that is "${scope.binding.name}"). To send a new message, write its type and fields: send Name(field = value) to ${s.port}.`
+                  : `There is no message to pass on here. To send a new message, write its type and fields: send Name(field = value) to ${s.port}.`,
+                s.messageSpan,
+              );
+            }
+            break;
+          }
+          const message = types.messages.get(s.message ?? '');
+          if (!message) {
+            error(`There is no message named "${s.message}".${suggest(s.message ?? '', types.messages.keys())} Declare it with "message ${s.message}(field, ...)".`, s.messageSpan);
+            break;
+          }
+          const seen = new Set<string>();
+          for (const arg of s.args) {
+            if (!message.fields.some((f) => f.name === arg.name)) {
+              const names = message.fields.map((f) => f.name);
+              error(`Message "${message.name}" has no field named "${arg.name}".${suggest(arg.name, names)}${names.length ? ` Its fields: ${names.join(', ')}.` : ' It has no fields.'}`, arg.span);
+            } else if (seen.has(arg.name)) error(`Field "${arg.name}" is set twice.`, arg.span);
+            seen.add(arg.name);
+          }
+          break;
+        }
+        case 'startTimer':
+          exprDeps(s.duration, flow, scope);
+          timerNamed(s.timer, s.span);
+          if (!scope.inHandler) info.hasUpdates = true;
+          break;
+        case 'cancelTimer':
+          timerNamed(s.timer, s.span);
+          if (!scope.inHandler) info.hasUpdates = true;
           break;
         case 'when': {
+          if (scope.inHandler) {
+            error('"when" watches a condition over time and cannot be used inside an "on" handler. Use "if" here.', s.span);
+            break;
+          }
           info.hasUpdates = true;
           info.hidden.set(s, info.size++);
           const inner = cloneFlow(flow);
@@ -274,14 +443,14 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
           let ctl = control;
           const branches: Flow[] = [];
           for (const b of s.branches) {
-            ctl = union(ctl, exprDeps(b.test, flow));
+            ctl = union(ctl, exprDeps(b.test, flow, scope));
             const inner = cloneFlow(flow);
-            walk(b.body, inner, ctl);
+            walk(b.body, inner, ctl, scope);
             branches.push(inner);
           }
           if (s.otherwise) {
             const inner = cloneFlow(flow);
-            walk(s.otherwise, inner, ctl);
+            walk(s.otherwise, inner, ctl, scope);
             branches.push(inner);
           }
           const before = new Set(flow.assigned);
@@ -301,13 +470,67 @@ export function analyzeModule(def: ModuleDef): ModuleInfo {
   const flow: Flow = { deps: new Map(), assigned: new Set() };
   walk(def.body, flow, EMPTY);
 
+  // ---- handlers -------------------------------------------------------------
+  const handled = new Set<string>();
+  const inboxesHandled = new Set<number>();
+  for (const h of def.handlers) {
+    const scope: Scope = { inHandler: true };
+    if (h.kind === 'start') {
+      if (handled.has('start')) error('This module already has an "on start" handler.', h.span);
+      handled.add('start');
+    } else if (h.kind === 'timer') {
+      if (timerNamed(h.timer ?? '', h.span)) {
+        if (handled.has(`timer ${h.timer}`)) error(`Timer "${h.timer}" already has a handler.`, h.span);
+        handled.add(`timer ${h.timer}`);
+      }
+    } else {
+      let port: SymbolInfo | undefined;
+      if (h.port !== undefined) {
+        const sym = info.symbols.get(h.port);
+        if (sym?.kind === 'inbox') port = sym;
+        else error(`"${h.port}" is not an inbox of this module. Declare it with "inbox ${h.port}".${suggest(h.port, info.inboxes.map((i) => i.name))}`, h.portSpan ?? h.span);
+      } else if (info.inboxes.length === 1) {
+        port = info.inboxes[0];
+      } else {
+        error(
+          info.inboxes.length === 0
+            ? 'This module has no inbox for messages to arrive at. Declare one with "inbox <name>".'
+            : `This module has several inboxes; say which one: on ${h.message} from ${info.inboxes[0].name} then ...`,
+          h.span,
+        );
+      }
+      const message = h.message === 'any' ? undefined : types.messages.get(h.message ?? '');
+      if (h.message !== 'any' && !message) {
+        error(`There is no message named "${h.message}".${suggest(h.message ?? '', types.messages.keys())} Declare it with "message ${h.message}(field, ...)", or use "on any" to handle every message.`, h.messageSpan ?? h.span);
+      }
+      if (info.symbols.has(h.binding)) error(`"${h.binding}" is already ${article(info.symbols.get(h.binding)!.kind)} of this module. Give the message another name with "as <name>".`, h.span);
+      scope.binding = { name: h.binding, message };
+      if (port) {
+        const key = `${h.message} from ${port.name}`;
+        if (handled.has(key)) error(`"${h.message}" arriving at "${port.name}" already has a handler.`, h.span);
+        handled.add(key);
+        info.handlerPort.set(h, port.offset);
+        inboxesHandled.add(port.offset);
+      }
+      if (message) {
+        info.hidden.set(h, info.size);
+        info.size += message.fields.length;
+      }
+    }
+    // Outputs keep the values of the last step, so a handler may read them.
+    walk(h.body, { deps: new Map(), assigned: new Set(info.outputs.map((o) => o.name)) }, EMPTY, scope);
+  }
+  for (const inbox of info.inboxes) {
+    if (!inboxesHandled.has(inbox.offset)) warn(`Nothing handles messages arriving at inbox "${inbox.name}". Add "on <Message> from ${inbox.name} then ... end".`, def.ports.find((p) => p.name === inbox.name)!.span);
+  }
+
   for (const out of info.outputs) {
     const deps = flow.deps.get(out.name);
     if (!deps) warn(`Output "${out.name}" is never given a value; it will stay at 0.`, out.decl!.span);
     else for (const d of deps) info.feedthrough.add(d);
   }
   for (const st of info.states) {
-    if (!assignedStates.has(st.name)) warn(`State "${st.name}" never changes: there is no "rate ${st.name} = ..." or "next ${st.name} = ...".`, st.decl!.span);
+    if (!assignedStates.has(st.name)) warn(`State "${st.name}" never changes: there is no "rate ${st.name} = ...", "next ${st.name} = ..." or "set ${st.name} = ...".`, st.decl!.span);
   }
 
   info.ok = !diagnostics.some((d) => d.severity === 'error');
@@ -337,6 +560,13 @@ function namesOf(stmt: Stmt, info: ModuleInfo, defs: Set<string>, uses: Set<stri
     case 'rate':
     case 'next': return read(stmt.value);
     case 'emit': if (stmt.value) read(stmt.value); return;
+    case 'set': return read(stmt.value);
+    case 'send':
+      stmt.args.forEach((a) => read(a.value));
+      if (stmt.after) read(stmt.after);
+      return;
+    case 'startTimer': return read(stmt.duration);
+    case 'cancelTimer': return;
     case 'when':
       read(stmt.test);
       stmt.body.forEach((s) => namesOf(s, info, defs, uses));
@@ -393,7 +623,7 @@ function mergeDeps(into: Flow, from: Flow): void {
 }
 
 function article(kind: SymbolKind): string {
-  return kind === 'input' || kind === 'output' ? `an ${kind}` : kind === 'local' ? 'a "let" value' : `a ${kind}`;
+  return kind === 'input' || kind === 'output' || kind === 'inbox' || kind === 'outbox' ? `an ${kind}` : kind === 'local' ? 'a "let" value' : `a ${kind}`;
 }
 
 function checkArity(
@@ -410,6 +640,7 @@ function checkArity(
 function checkConstant(
   expr: Expr, params: ReadonlySet<string>, decl: Decl,
   error: (message: string, span: Span) => void,
+  enums: ReadonlyMap<string, EnumDef>,
 ): void {
   switch (expr.type) {
     case 'num':
@@ -417,26 +648,27 @@ function checkConstant(
     case 'ref': {
       const name = expr.path.join('.');
       if (name === 'pi' || name === 'inf') return;
+      if (expr.path.length === 2 && enums.get(expr.path[0])?.members.includes(expr.path[1])) return;
       if (!params.has(name)) {
         error(`The ${decl.kind === 'state' ? 'initial value' : 'default'} of "${decl.name}" can only use numbers and params declared above it; "${name}" is not one of those.`, expr.span);
       }
       return;
     }
     case 'unary':
-      return checkConstant(expr.arg, params, decl, error);
+      return checkConstant(expr.arg, params, decl, error, enums);
     case 'binary':
-      checkConstant(expr.left, params, decl, error);
-      return checkConstant(expr.right, params, decl, error);
+      checkConstant(expr.left, params, decl, error, enums);
+      return checkConstant(expr.right, params, decl, error, enums);
     case 'cond':
-      checkConstant(expr.test, params, decl, error);
-      checkConstant(expr.then, params, decl, error);
-      return checkConstant(expr.otherwise, params, decl, error);
+      checkConstant(expr.test, params, decl, error, enums);
+      checkConstant(expr.then, params, decl, error, enums);
+      return checkConstant(expr.otherwise, params, decl, error, enums);
     case 'call':
       if (!isPure(expr.name)) {
         error(`${expr.name}() cannot be used in the ${decl.kind === 'state' ? 'initial value' : 'default'} of "${decl.name}".`, expr.span);
         return;
       }
       checkArity(expr.name, expr.args.length, PURE[expr.name].min, PURE[expr.name].max, PURE[expr.name].signature, expr.span, error);
-      for (const a of expr.args) checkConstant(a, params, decl, error);
+      for (const a of expr.args) checkConstant(a, params, decl, error, enums);
   }
 }

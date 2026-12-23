@@ -1,13 +1,13 @@
 // Flattens a system definition into module instances ("leaves"), wires their
 // ports, compiles each instance to closures and works out the evaluation order.
 
-import type { Decl, Definition, Diagnostic, Expr, ModuleDef, Span, SystemDef, UseStmt } from './ast';
-import { analyzeModule, suggest, type ModuleInfo } from './analyze';
-import { compileExpr, compileStatements, sequence, type CompileEnv, type Num } from './compile';
-import { DelayLine } from './memory';
+import type { ConnectStmt, Decl, Definition, Diagnostic, Expr, ModuleDef, Span, SystemDef, UseStmt } from './ast';
+import { analyzeModule, suggest, type ModuleInfo, type Types } from './analyze';
+import { compileBlock, compileExpr, compileStatements, sequence, type CompileEnv, type Num, type StatementEnv } from './compile';
+import { DelayLine, type MsgType } from './memory';
 import {
   Simulation, type GraphEdge, type GraphNode, type GraphPort, type Leaf, type LeafKind,
-  type ResolvedChart, type ScopeGraph, type SignalRef, type SimSettings, type Tunable,
+  type Link, type ResolvedChart, type Route, type ScopeGraph, type SignalRef, type SimSettings, type Tunable,
 } from './simulation';
 
 export interface BuildResult {
@@ -36,8 +36,15 @@ interface SysScope {
 
 /** A diagram edge plus the signal it carries, so its timing can be worked out once wiring is complete. */
 interface ScopeEdge extends GraphEdge {
-  srcLeaf: Leaf;
-  srcSlot: number;
+  srcLeaf?: Leaf;
+  srcSlot?: number;
+}
+
+/** One end of a message connection: a port of an instance, or a pass-through port of a system. */
+interface MessageEnd {
+  key: string;
+  node: string;
+  port: string;
 }
 
 interface Endpoint {
@@ -47,6 +54,7 @@ interface Endpoint {
   port: string;
 }
 
+const withArticle = (kind: string) => (/^[aeiou]/.test(kind) ? `an ${kind}` : `a ${kind}`);
 const isScope = (x: Leaf | SysScope): x is SysScope => (x as SysScope).children !== undefined;
 const join = (path: string, name: string) => (path ? `${path}.${name}` : name);
 const SYNTH_OUTPUT = '=';
@@ -54,10 +62,10 @@ const MAX_CHART_SERIES = 8;
 const MAX_INSTANCES = 5000;
 
 const infoCache = new WeakMap<ModuleDef, ModuleInfo>();
-function moduleInfo(def: ModuleDef): ModuleInfo {
+function moduleInfo(def: ModuleDef, types: Types): ModuleInfo {
   let info = infoCache.get(def);
-  if (!info) {
-    info = analyzeModule(def);
+  if (!info || info.types !== types) {
+    info = analyzeModule(def, types);
     infoCache.set(def, info);
   }
   return info;
@@ -67,7 +75,7 @@ function moduleInfo(def: ModuleDef): ModuleInfo {
 function portModule(name: string, decl: Decl): ModuleDef {
   const span = decl.span;
   return {
-    type: 'module', name, span, nameSpan: span, text: `input ${name}`,
+    type: 'module', name, span, nameSpan: span, text: `input ${name}`, ports: [], timers: [], handlers: [],
     decls: [
       { kind: 'input', name: 'in', span, unit: decl.unit, doc: decl.doc, min: decl.min, max: decl.max },
       { kind: 'output', name: 'out', span, unit: decl.unit, doc: decl.doc },
@@ -95,8 +103,35 @@ class Builder {
   private tasks: ((sim: Simulation) => void)[] = [];
   private exprCount = 0;
   private tooBig = false;
+  private types: Types;
+  private msgTypes = new Map<string, MsgType>();
+  /** Message connections: from one end to the ends it feeds. */
+  private msgEdges = new Map<string, { to: string; link?: Link }[]>();
+  private msgInboxes = new Map<string, { leaf: Leaf; inbox: number }>();
 
-  constructor(private defs: Map<string, Definition>, private broken: ReadonlySet<string>) {}
+  constructor(private defs: Map<string, Definition>, private broken: ReadonlySet<string>) {
+    const messages = new Map();
+    const enums = new Map();
+    for (const def of defs.values()) {
+      if (def.type === 'message') messages.set(def.name, def);
+      else if (def.type === 'enum') enums.set(def.name, def);
+    }
+    this.types = { messages, enums };
+    for (const def of messages.values()) {
+      this.msgTypes.set(def.name, {
+        id: this.msgTypes.size,
+        name: def.name,
+        fields: def.fields.map((f: { name: string; enumName?: string }) => ({ name: f.name, members: f.enumName ? enums.get(f.enumName)?.members : undefined })),
+      });
+    }
+  }
+
+  /** Value of an enum constant such as Aspect.Stop. */
+  private constOf = (path: string[]): number | undefined => {
+    if (path.length !== 2) return undefined;
+    const index = this.types.enums.get(path[0])?.members.indexOf(path[1]) ?? -1;
+    return index >= 0 ? index : undefined;
+  };
 
   private error(message: string, span: Span, def: string): void {
     this.diagnostics.push({ severity: 'error', message, span, def });
@@ -123,6 +158,13 @@ class Builder {
     }
     const root = this.instantiateSystem(def, '', new Map(), [def.name]);
     if (this.failed) return undefined;
+    for (const leaf of this.leaves) {
+      leaf.routes = leaf.info.outboxes.map((_, k) => {
+        const routes: Route[] = [];
+        this.routesFrom(`o:${leaf.index}:${k}`, [], new Set(), routes);
+        return routes;
+      });
+    }
 
     const settings: SimSettings = {
       timestep: def.settings.timestep ?? 0.01,
@@ -134,6 +176,8 @@ class Builder {
     };
     const sim = new Simulation(def.name, settings, this.nextSlot);
     sim.leaves = this.leaves;
+    sim.msgTypes = this.msgTypes;
+    sim.lifelines = this.leaves.filter((l) => l.kind === 'module' && (l.info.inboxes.length > 0 || l.info.outboxes.length > 0)).map((l) => l.path);
     for (const task of this.tasks) task(sim);
     if (this.failed) return undefined;
 
@@ -156,7 +200,14 @@ class Builder {
       sourceSlots: new Array(info.inputs.length).fill(undefined),
       delays: Array.from({ length: info.delayCount }, () => new DelayLine()),
       run: () => {}, stageRuns: [],
+      index: this.leaves.length,
+      routes: info.outboxes.map(() => []),
+      onMessage: info.inboxes.map(() => new Map()),
+      onAny: info.inboxes.map(() => undefined),
+      onTimer: info.timers.map(() => undefined),
+      onStart: undefined,
     };
+    info.inboxes.forEach((_, k) => this.msgInboxes.set(`i:${leaf.index}:${k}`, { leaf, inbox: k }));
     this.nextSlot += info.size;
     this.leaves.push(leaf);
     if (this.leaves.length > MAX_INSTANCES && !this.tooBig) {
@@ -171,6 +222,7 @@ class Builder {
     return {
       mem: sim.mem,
       slotOf: (name) => slots.get(name),
+      constOf: this.constOf,
       error: (message, span) => {
         const hint = message.startsWith('Unknown name') ? ` ${what} can only use numbers and params.` : '';
         this.error(message + hint, span, defName);
@@ -218,7 +270,7 @@ class Builder {
         });
       } else if (decl.kind === 'input') {
         if (!claim(decl.name, 'an input', decl.span)) continue;
-        const info = moduleInfo(portModule(decl.name, decl));
+        const info = moduleInfo(portModule(decl.name, decl), this.types);
         const leaf = this.makeLeaf(info, join(path, decl.name), decl.name, 'in', 'input');
         scope.inputs.set(decl.name, leaf);
         const bound = bindings.get(decl.name);
@@ -237,6 +289,7 @@ class Builder {
         });
       }
     }
+    for (const port of def.ports) claim(port.name, port.kind === 'inbox' ? 'an inbox' : 'an outbox', port.span);
     for (const [name, bound] of bindings) {
       if (!scope.params.has(name) && !scope.inputs.has(name)) {
         const names = [...scope.params.keys(), ...scope.inputs.keys()];
@@ -253,6 +306,10 @@ class Builder {
       const target = this.defs.get(use.defName);
       if (!target) {
         this.error(`There is no module or system named "${use.defName}".${suggest(use.defName, this.defs.keys())}`, use.defSpan, def.name);
+        continue;
+      }
+      if (target.type === 'message' || target.type === 'enum') {
+        this.error(`"${target.name}" is ${target.type === 'message' ? 'a message' : 'an enum'}, not a module or system, so it cannot be used as an instance.`, use.defSpan, def.name);
         continue;
       }
       if (this.broken.has(target.name)) {
@@ -291,6 +348,10 @@ class Builder {
     // Connections.
     const driven = new Set<string>();
     for (const conn of def.connects) {
+      if (this.connectMessages(scope, conn)) continue;
+      if (conn.props.length > 0) {
+        this.error('"with" settings (delay, jitter, loss) describe a message link and only apply when an outbox is connected to an inbox.', conn.props[0].span, def.name);
+      }
       const target = this.resolveTarget(scope, conn.to.path, conn.to.span);
       if (!target) continue;
       const key = `${target.leaf.path}#${target.index}`;
@@ -334,13 +395,111 @@ class Builder {
     });
   }
 
+  // ------------------------------------------------------ message connections
+
+  private messageSource(scope: SysScope, path: string[]): MessageEnd | undefined {
+    if (path.length === 1) {
+      return scope.def.ports.some((p) => p.kind === 'inbox' && p.name === path[0])
+        ? { key: `s:${scope.path}:${path[0]}`, node: path[0], port: 'out' }
+        : undefined;
+    }
+    if (path.length !== 2) return undefined;
+    const child = scope.children.get(path[0]);
+    if (!child) return undefined;
+    if (isScope(child)) {
+      return child.def.ports.some((p) => p.kind === 'outbox' && p.name === path[1])
+        ? { key: `s:${child.path}:${path[1]}`, node: path[0], port: path[1] }
+        : undefined;
+    }
+    const k = child.info.outboxes.findIndex((o) => o.name === path[1]);
+    return k >= 0 ? { key: `o:${child.index}:${k}`, node: path[0], port: path[1] } : undefined;
+  }
+
+  private messageTarget(scope: SysScope, path: string[]): MessageEnd | undefined {
+    if (path.length === 1) {
+      return scope.def.ports.some((p) => p.kind === 'outbox' && p.name === path[0])
+        ? { key: `s:${scope.path}:${path[0]}`, node: path[0], port: 'in' }
+        : undefined;
+    }
+    if (path.length !== 2) return undefined;
+    const child = scope.children.get(path[0]);
+    if (!child) return undefined;
+    if (isScope(child)) {
+      return child.def.ports.some((p) => p.kind === 'inbox' && p.name === path[1])
+        ? { key: `s:${child.path}:${path[1]}`, node: path[0], port: path[1] }
+        : undefined;
+    }
+    const k = child.info.inboxes.findIndex((o) => o.name === path[1]);
+    return k >= 0 ? { key: `i:${child.index}:${k}`, node: path[0], port: path[1] } : undefined;
+  }
+
+  /** Handles a connection between message ports. Returns false when the connection is about signals. */
+  private connectMessages(scope: SysScope, conn: ConnectStmt): boolean {
+    const def = scope.def;
+    const from = conn.from.type === 'ref' ? this.messageSource(scope, conn.from.path) : undefined;
+    const to = this.messageTarget(scope, conn.to.path);
+    if (!from && !to) {
+      // Catch the common slip of wiring message ports the wrong way round.
+      const backwards = conn.from.type === 'ref' && this.messageTarget(scope, conn.from.path) && this.messageSource(scope, conn.to.path);
+      if (!backwards) return false;
+      this.error(`This connection runs backwards: messages leave an outbox and arrive at an inbox. Write "connect ${conn.to.path.join('.')} -> ${(conn.from as { path: string[] }).path.join('.')}".`, conn.span, def.name);
+      return true;
+    }
+    const toText = conn.to.path.join('.');
+    if (!from) {
+      this.error(`"${toText}" receives messages, so it must be fed from an outbox (for example "connect sender.outbox -> ${toText}"), not from a signal.`, conn.from.span, def.name);
+      return true;
+    }
+    if (!to) {
+      this.error(`"${(conn.from as { path: string[] }).path.join('.')}" sends messages, so it must be connected to an inbox, not to "${toText}".`, conn.to.span, def.name);
+      return true;
+    }
+    let link: Link | undefined;
+    if (conn.props.length > 0) {
+      link = {};
+      const made = link;
+      const seen = new Set<string>();
+      for (const prop of conn.props) {
+        if (prop.name !== 'delay' && prop.name !== 'jitter' && prop.name !== 'loss') {
+          this.error(`A message link has no setting named "${prop.name}". It can have delay (time in transit), jitter (extra random delay, up to this much) and loss (share of messages lost, 0 to 1).`, prop.span, def.name);
+          continue;
+        }
+        if (seen.has(prop.name)) this.error(`"${prop.name}" is set twice.`, prop.span, def.name);
+        seen.add(prop.name);
+        const name = prop.name;
+        this.tasks.push((sim) => {
+          made[name] = compileExpr(prop.value, this.constEnv(sim, scope.params, def.name, 'A link setting'));
+        });
+      }
+    }
+    const list = this.msgEdges.get(from.key) ?? [];
+    list.push({ to: to.key, link });
+    this.msgEdges.set(from.key, list);
+    scope.edges.push({ from: { node: from.node, port: from.port }, to: { node: to.node, port: to.port }, delayed: true, message: true });
+    return true;
+  }
+
+  /** Follows message connections from one end, through any system ports, to the inboxes they reach. */
+  private routesFrom(key: string, hops: Link[], seen: Set<string>, out: Route[]): void {
+    for (const edge of this.msgEdges.get(key) ?? []) {
+      const next = edge.link ? [...hops, edge.link] : hops;
+      const end = this.msgInboxes.get(edge.to);
+      if (end) out.push({ leaf: end.leaf, inbox: end.inbox, hops: next });
+      else if (!seen.has(edge.to)) {
+        seen.add(edge.to);
+        this.routesFrom(edge.to, next, seen, out);
+        seen.delete(edge.to);
+      }
+    }
+  }
+
   private noteInnerErrors(before: number, inner: string, use: UseStmt, outer: string): void {
     const hasInner = this.diagnostics.slice(before).some((d) => d.severity === 'error' && d.def !== outer);
     if (hasInner) this.error(`"${inner}" has errors; fix them to use it here.`, use.defSpan, outer);
   }
 
   private instantiateModule(def: ModuleDef, use: UseStmt, args: Map<string, Bound>, scope: SysScope): Leaf | undefined {
-    const info = moduleInfo(def);
+    const info = moduleInfo(def, this.types);
     if (!info.ok) {
       const first = info.diagnostics.find((d) => d.severity === 'error');
       this.error(`Module "${def.name}" has errors; fix them to use it here.${first ? ` First problem (line ${first.span.line}): ${first.message}` : ''}`, use.defSpan, scope.def.name);
@@ -421,28 +580,77 @@ class Builder {
 
   private compileLeaf(sim: Simulation, leaf: Leaf): void {
     const info = leaf.info;
+    const V = sim.mem.V;
     const inputIndex = new Map(info.inputs.map((s, i) => [s.name, i]));
     leaf.delays.forEach((d) => sim.mem.delays.push(d));
-    const actions = compileStatements(info.def.body, {
+    const env: StatementEnv = {
       mem: sim.mem,
       slotOf: (name) => {
         const sym = info.symbols.get(name);
-        if (!sym) return undefined;
+        if (!sym || sym.kind === 'inbox' || sym.kind === 'outbox' || sym.kind === 'timer') return undefined;
         if (sym.kind === 'input') return leaf.sourceSlots[inputIndex.get(name)!] ?? leaf.base + sym.offset;
         return leaf.base + sym.offset;
       },
+      constOf: this.constOf,
       targetSlot: (name) => leaf.base + (info.symbols.get(name)?.offset ?? 0),
       instance: {
         path: leaf.path,
+        index: leaf.index,
         hiddenSlot: (node) => leaf.base + (info.hidden.get(node) ?? 0),
         delayLine: (node) => leaf.delays[info.delays.get(node) ?? 0],
         addContinuous: (slot) => sim.contSlots.push(slot),
         onReset: (action) => sim.resetters.push(action),
+        timer: (name) => {
+          const index = info.timers.findIndex((t) => t.name === name);
+          return index < 0 ? undefined : { slot: leaf.base + info.timers[index].offset, index };
+        },
+        outbox: (name) => Math.max(0, info.outboxes.findIndex((o) => o.name === name)),
+        messageType: (name) => this.msgTypes.get(name),
       },
       error: (message, span) => this.error(message, span, info.def.name),
-    });
+    };
+    const actions = compileStatements(info.def.body, env);
     leaf.run = sequence(actions);
     leaf.stageRuns = info.stages.map((stage) => (stage.full ? leaf.run : sequence(stage.statements.map((i) => actions[i]))));
+
+    // A timer that is not running has an expiry of infinity.
+    for (const timer of info.timers) {
+      const slot = leaf.base + timer.offset;
+      sim.resetters.push(() => {
+        V[slot] = Infinity;
+        V[slot + 1] = 0;
+        V[slot + 2] = 0;
+      });
+    }
+
+    for (const handler of info.def.handlers) {
+      const message = handler.kind === 'message' && handler.message !== 'any' ? this.types.messages.get(handler.message ?? '') : undefined;
+      const fieldBase = message ? leaf.base + (info.hidden.get(handler) ?? 0) : -1;
+      const prefix = `${handler.binding}.`;
+      const run = compileBlock(handler.body, {
+        ...env,
+        inHandler: true,
+        // Inside the handler, <binding>.<field> reads the copy of the message's fields.
+        slotOf: (name) => {
+          if (message && name.startsWith(prefix)) {
+            const k = message.fields.findIndex((f) => f.name === name.slice(prefix.length));
+            if (k >= 0) return fieldBase + k;
+          }
+          return env.slotOf(name);
+        },
+      });
+      if (handler.kind === 'start') leaf.onStart = run;
+      else if (handler.kind === 'timer') {
+        const index = info.timers.findIndex((t) => t.name === handler.timer);
+        if (index >= 0) leaf.onTimer[index] = run;
+      } else {
+        const port = info.handlerPort.get(handler);
+        if (port === undefined) continue;
+        const type = message ? this.msgTypes.get(message.name) : undefined;
+        if (type) leaf.onMessage[port].set(type.id, { run, slot: fieldBase });
+        else if (handler.message === 'any') leaf.onAny[port] = { run, slot: -1 };
+      }
+    }
   }
 
   // ------------------------------------------------- system-level expressions
@@ -463,6 +671,7 @@ class Builder {
           return e;
         case 'ref': {
           const key = e.path.join('.');
+          if (this.constOf(e.path) !== undefined) return e;
           if (e.path.length === 1) {
             if (['time', 't', 'dt', 'pi', 'inf'].includes(key)) return e;
             const slot = scope.params.get(key);
@@ -497,7 +706,7 @@ class Builder {
     const span = expr.span;
     const text = scope.def.text.slice(span.offset - scope.def.span.offset, span.offset - scope.def.span.offset + span.length);
     const synthetic: ModuleDef = {
-      type: 'module', name: sysName, span, nameSpan: span, text,
+      type: 'module', name: sysName, span, nameSpan: span, text, ports: [], timers: [], handlers: [],
       decls: [
         ...[...signals.keys()].map((key): Decl => ({ kind: 'input', name: key, span })),
         ...[...params.keys()].map((key): Decl => ({ kind: 'param', name: key, span })),
@@ -505,7 +714,7 @@ class Builder {
       ],
       body: [{ type: 'assign', target: SYNTH_OUTPUT, value: body, span }],
     };
-    const info = analyzeModule(synthetic);
+    const info = analyzeModule(synthetic, this.types);
     if (!info.ok) {
       for (const d of info.diagnostics) if (d.severity === 'error') this.diagnostics.push({ ...d, def: sysName });
       return undefined;
@@ -570,7 +779,7 @@ class Builder {
     // A state can be read directly, as if it were an output.
     if (!sym || (sym.kind !== 'output' && sym.kind !== 'state')) {
       const names = [...child.info.outputs, ...child.info.states].map((o) => o.name);
-      const why = sym ? `"${portName}" is ${sym.kind === 'input' ? 'an input' : `a ${sym.kind}`} of "${child.typeName}", not an output or state.` : `Module "${child.typeName}" has no output or state named "${portName}".${suggest(portName, names)}`;
+      const why = sym ? `"${portName}" is ${withArticle(sym.kind)} of "${child.typeName}", not an output or state.` : `Module "${child.typeName}" has no output or state named "${portName}".${suggest(portName, names)}`;
       return fail(`${why}${names.length ? ` It offers: ${names.join(', ')}.` : ''}`);
     }
     return { leaf: child, slot: child.base + sym.offset, node: instName, port: portName };
@@ -608,7 +817,7 @@ class Builder {
     if (index < 0) {
       const names = child.info.inputs.map((i) => i.name);
       const sym = child.info.symbols.get(portName);
-      const why = sym ? `"${portName}" is ${sym.kind === 'output' ? 'an output' : `a ${sym.kind}`} of "${child.typeName}", not an input.${sym.kind === 'param' ? ` Set params with "use ${child.typeName} as ${instName} with ${portName} = ...".` : ''}` : `Module "${child.typeName}" has no input named "${portName}".${suggest(portName, names)}`;
+      const why = sym ? `"${portName}" is ${withArticle(sym.kind)} of "${child.typeName}", not an input.${sym.kind === 'param' ? ` Set params with "use ${child.typeName} as ${instName} with ${portName} = ...".` : ''}` : `Module "${child.typeName}" has no input named "${portName}".${suggest(portName, names)}`;
       return fail(`${why}${names.length ? ` Its inputs: ${names.join(', ')}.` : ''}`);
     }
     return { leaf: child, slot: child.base + child.info.inputs[index].offset, node: instName, port: portName, index };
@@ -727,6 +936,10 @@ class Builder {
       })),
       outputs: leaf.info.outputs.map((p) => ({ name: p.name, slot: leaf.base + p.offset, unit: p.decl?.unit, doc: p.decl?.doc })),
     });
+    const messagePort = (name: string): GraphPort => ({ name, slot: -1, message: true, connected: true });
+    for (const port of scope.def.ports) {
+      if (port.kind === 'inbox') nodes.push({ id: port.name, kind: 'in', type: 'inbox', path: join(scope.path, port.name), inputs: [], outputs: [messagePort('out')] });
+    }
     for (const [name, leaf] of scope.inputs) {
       nodes.push({ id: name, kind: 'in', type: 'input', path: leaf.path, ...leafPorts(leaf) });
     }
@@ -734,8 +947,14 @@ class Builder {
       if (isScope(child)) {
         nodes.push({
           id: name, kind: 'system', type: child.def.name, path: child.path, about: child.def.about,
-          inputs: [...child.inputs].map(([n, l]) => ({ ...leafPorts(l).inputs[0], name: n })),
-          outputs: [...child.outputs].map(([n, l]) => ({ ...leafPorts(l).outputs[0], name: n })),
+          inputs: [
+            ...[...child.inputs].map(([n, l]) => ({ ...leafPorts(l).inputs[0], name: n })),
+            ...child.def.ports.filter((p) => p.kind === 'inbox').map((p) => messagePort(p.name)),
+          ],
+          outputs: [
+            ...[...child.outputs].map(([n, l]) => ({ ...leafPorts(l).outputs[0], name: n })),
+            ...child.def.ports.filter((p) => p.kind === 'outbox').map((p) => messagePort(p.name)),
+          ],
         });
         this.collectGraphs(sim, child);
       } else {
@@ -746,6 +965,8 @@ class Builder {
             ports.outputs.push({ name: s.name, slot: child.base + s.offset, unit: s.decl?.unit, doc: s.decl?.doc });
           }
         }
+        for (const p of child.info.inboxes) ports.inputs.push(messagePort(p.name));
+        for (const p of child.info.outboxes) ports.outputs.push(messagePort(p.name));
         nodes.push({ id: name, kind: 'module', type: child.typeName, path: child.path, about: child.info.def.about, ...ports });
       }
     }
@@ -755,7 +976,13 @@ class Builder {
     for (const [name, leaf] of scope.outputs) {
       nodes.push({ id: name, kind: 'out', type: 'output', path: leaf.path, text: leaf.info.def.text, ...leafPorts(leaf) });
     }
-    const edges: GraphEdge[] = scope.edges.map((e) => ({ from: e.from, to: e.to, delayed: this.isDelayed(e.srcLeaf, e.srcSlot) }));
+    for (const port of scope.def.ports) {
+      if (port.kind === 'outbox') nodes.push({ id: port.name, kind: 'out', type: 'outbox', path: join(scope.path, port.name), inputs: [messagePort('in')], outputs: [] });
+    }
+    const edges: GraphEdge[] = scope.edges.map((e) => ({
+      from: e.from, to: e.to, message: e.message,
+      delayed: e.srcLeaf === undefined || e.srcSlot === undefined ? true : this.isDelayed(e.srcLeaf, e.srcSlot),
+    }));
     const graph: ScopeGraph = { path: scope.path, system: scope.def.name, nodes, edges };
     sim.graphs.set(scope.path, graph);
   }

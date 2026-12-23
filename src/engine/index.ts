@@ -1,20 +1,20 @@
 // Public surface of the simulation engine. Nothing in here depends on the UI.
 
 import type { Definition, Diagnostic } from './ast';
-import { analyzeModule } from './analyze';
+import { analyzeModule, suggest, type Types } from './analyze';
 import { buildSimulation, type BuildResult } from './build';
 import { parse } from './parser';
 
 export * from './ast';
 export { parse, instanceNameFor } from './parser';
-export { analyzeModule, type ModuleInfo } from './analyze';
+export { analyzeModule, type ModuleInfo, type Types } from './analyze';
 export { buildSimulation, type BuildResult } from './build';
 export {
   Simulation, formatTime,
-  type GraphEdge, type GraphNode, type GraphPort, type Leaf, type ResolvedChart, type ScopeGraph,
-  type SignalRef, type SimSettings, type Snapshot, type Tunable,
+  type GraphEdge, type GraphNode, type GraphPort, type Leaf, type MessageRecord, type MessageStatus, type ResolvedChart,
+  type ScopeGraph, type SignalRef, type SimSettings, type Snapshot, type TimerRecord, type Tunable,
 } from './simulation';
-export { Recorder, type SimEvent } from './memory';
+export { Recorder, type MsgType, type SimEvent } from './memory';
 export { FUNCTION_REFERENCE } from './builtins';
 
 export interface SourceFile {
@@ -50,7 +50,7 @@ export function loadProgram(sources: SourceFile[]): Program {
       if (existing !== undefined) {
         found.push({
           severity: 'error',
-          message: `The name "${def.name}" is already used by another ${program.defs.get(def.name)!.type}. Every module and system needs its own name.`,
+          message: `The name "${def.name}" is already used by another ${program.defs.get(def.name)!.type}. Every module, system, message and enum needs its own name.`,
           span: def.nameSpan,
           def: def.name,
         });
@@ -59,12 +59,43 @@ export function loadProgram(sources: SourceFile[]): Program {
       program.defs.set(def.name, def);
       program.origin.set(def.name, source.id);
       if (syntaxErrors) program.broken.add(def.name);
-      if (def.type === 'module') found.push(...analyzeModule(def).diagnostics);
     }
     program.bySource.set(source.id, definitions);
     program.diagnostics.set(source.id, found);
   }
+
+  // Modules may use messages and enums declared in any source, so check them once everything is read.
+  const types = typesOf(program.defs);
+  for (const [id, definitions] of program.bySource) {
+    const found = program.diagnostics.get(id)!;
+    for (const def of definitions) {
+      if (program.defs.get(def.name) !== def) continue;
+      if (def.type === 'module') found.push(...analyzeModule(def, types).diagnostics);
+      else if (def.type === 'message') {
+        for (const field of def.fields) {
+          if (field.enumName !== undefined && !types.enums.has(field.enumName)) {
+            found.push({
+              severity: 'error',
+              message: `There is no enum named "${field.enumName}".${suggest(field.enumName, types.enums.keys())} Declare it with "enum ${field.enumName}: First, Second", or leave the field as a plain number.`,
+              span: field.span,
+              def: def.name,
+            });
+          }
+        }
+      }
+    }
+  }
   return program;
+}
+
+export function typesOf(defs: ReadonlyMap<string, Definition>): Types {
+  const messages = new Map();
+  const enums = new Map();
+  for (const def of defs.values()) {
+    if (def.type === 'message') messages.set(def.name, def);
+    else if (def.type === 'enum') enums.set(def.name, def);
+  }
+  return { messages, enums };
 }
 
 /** Build a runnable simulation of one system from source text (convenience for tests and scripts). */

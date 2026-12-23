@@ -13,8 +13,11 @@ export interface Doc {
 
 export interface DocInfo {
   doc: Doc;
-  /** First definition found in the text, if it parses far enough to have one. */
-  kind: 'module' | 'system' | 'unknown';
+  /**
+   * What the text defines, from its first definition, if it parses far enough to
+   * have one. "types" is a document of message and enum declarations.
+   */
+  kind: 'module' | 'system' | 'types' | 'unknown';
   name: string;
   about?: string;
   category?: string;
@@ -39,7 +42,7 @@ export interface Stored {
 }
 
 function nameOf(text: string): string | undefined {
-  return /^\s*(?:module|system)\s+([A-Za-z_][A-Za-z0-9_]*)/m.exec(text)?.[1];
+  return /^\s*(?:module|system|message|enum)\s+([A-Za-z_][A-Za-z0-9_]*)/m.exec(text)?.[1];
 }
 
 function builtinDocs(): Doc[] {
@@ -117,7 +120,15 @@ export function describe(doc: Doc, definitions?: Definition[]): DocInfo {
   const defs = definitions ?? parse(doc.text).definitions;
   const def = defs[0];
   const modified = doc.original !== undefined && doc.text !== doc.original;
-  if (def) return { doc, kind: def.type, name: def.name, about: def.about, category: def.category, modified };
+  if (def && (def.type === 'module' || def.type === 'system')) {
+    return { doc, kind: def.type, name: def.name, about: def.about, category: def.category, modified };
+  }
+  if (def) {
+    // A document of messages and enums is named by its opening comment, when it has one.
+    const title = /^\s*(?:#|\/\/)\s*(.+)$/m.exec(doc.text.slice(0, def.span.offset))?.[1].trim();
+    const count = defs.length;
+    return { doc, kind: 'types', name: title || def.name, about: `${count} message and enum ${count === 1 ? 'definition' : 'definitions'}`, modified };
+  }
   const loose = /^\s*(module|system)\s+([A-Za-z_][A-Za-z0-9_]*)?/m.exec(doc.text);
   return { doc, kind: (loose?.[1] as 'module' | 'system') ?? 'unknown', name: loose?.[2] ?? 'Untitled', modified };
 }

@@ -9,6 +9,29 @@ export interface SimEvent {
   kind: 'event' | 'error';
 }
 
+/** A kind of message, as the runtime sees it. */
+export interface MsgType {
+  id: number;
+  name: string;
+  /** Field names in order; `members` labels the values of an enum-typed field. */
+  fields: { name: string; members?: string[] }[];
+}
+
+export interface Msg {
+  type: MsgType;
+  values: number[];
+}
+
+/** What compiled statements call to make things happen outside their own instance. */
+export interface EventHost {
+  /** Send a new message from an outbox of an instance. */
+  post(leaf: number, outbox: number, type: MsgType, values: number[], after: number): void;
+  /** Pass on the message currently being handled. */
+  forward(leaf: number, outbox: number, after: number): void;
+  startTimer(leaf: number, timer: number, duration: number, repeat: boolean): void;
+  cancelTimer(leaf: number, timer: number): void;
+}
+
 export interface DelaySnapshot {
   times: number[];
   values: number[];
@@ -101,6 +124,10 @@ export class Mem {
   record = true;
 
   events: SimEvent[] = [];
+  /** Set by the simulation; lets statements send messages and run timers. */
+  host: EventHost | undefined;
+  /** The message being handled, while an "on <Message>" handler runs. */
+  current: Msg | undefined;
   delays: DelayLine[] = [];
   pendingDelays: DelayLine[] = [];
 
