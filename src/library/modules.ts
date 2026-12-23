@@ -454,4 +454,214 @@ end`,
   rate y = x * (rho - z) - y
   rate z = x * y - beta * z
 end`,
+
+  // ---------------------------------------------------------------- Messaging
+  `module MessageRelay
+  about "Passes every message on after a processing delay, like a radio repeater or a gateway."
+  category "Messaging"
+  param hold = 0.1 from 0 to 5 "time each message spends here"
+  inbox in
+  outbox out
+  state passed = 0
+  output count = passed
+  on any from in as m then
+    send m to out after hold
+    set passed = passed + 1
+  end
+end`,
+
+  `module MessageWatchdog
+  about "Expects a message at least every so often. Raises an event when they stop and another when they resume."
+  category "Messaging"
+  param timeout = 10 from 1 to 60 "longest gap allowed between messages"
+  inbox in
+  timer watch
+  state late = 0
+  output stale = late
+  output left = remaining(watch)
+  on start then
+    start watch for timeout
+  end
+  on any from in then
+    if late then
+      emit "messages resumed"
+    end
+    set late = 0
+    start watch for timeout
+  end
+  on timer watch then
+    set late = 1
+    emit "no message in time"
+  end
+end`,
+
+  `module MessageCounter
+  about "Counts the messages that arrive and how long ago the last one came."
+  category "Messaging"
+  inbox in
+  state total = 0
+  state lastAt = 0
+  output count = total
+  output sinceLast = if total > 0 then time - lastAt else 0
+  on any from in then
+    set total = total + 1
+    set lastAt = time
+  end
+end`,
+
+  // ------------------------------------------------- Train control (example)
+  `module SignalControl
+  about "Sets a signal to Stop when an approaching train is detected well before it, and clears it after a hold time, as if another train were leaving the block ahead."
+  category "Train control (example)"
+  input trainPosition = 0 [m]
+  param detectAt = 400 [m] "where the approaching train is detected"
+  param hold = 90 from 0 to 300 [s] "how long the signal stays at Stop"
+  timer clearing
+  state shown = Aspect.Clear
+  output aspect = shown
+  when trainPosition >= detectAt then
+    next shown = Aspect.Stop
+    start clearing for hold
+  end
+  on timer clearing then
+    set shown = Aspect.Clear
+  end
+end`,
+
+  `module WaysideUnit
+  about "Reads a signal and broadcasts its aspect: at a regular interval, and at once when the aspect changes."
+  category "Train control (example)"
+  param id = 1
+  param interval = 5 from 1 to 20 [s] "time between status broadcasts"
+  input aspect = Aspect.Stop "aspect the signal is showing"
+  outbox radio
+  timer beacon
+
+  on start then
+    start beacon for interval
+  end
+
+  on timer beacon then
+    send WaysideStatus(device = id, aspect = aspect) to radio
+    start beacon for interval
+  end
+
+  # A change of aspect is announced without waiting for the next broadcast.
+  when aspect != previous(aspect) then
+    send WaysideStatus(device = id, aspect = aspect) to radio
+    emit "signal aspect changed", aspect
+  end
+end`,
+
+  `module OnboardComputer
+  about "Keeps the latest signal status and brakes the train to stop short of a signal that is not clear. If status messages stop arriving in time, it assumes Stop. It also reports its position and expects each report to be acknowledged."
+  category "Train control (example)"
+  param train = 101
+  param statusTimeout = 12 from 2 to 40 [s] "longest gap allowed between status messages"
+  param reportInterval = 8 from 2 to 30 [s] "time between position reports"
+  param ackTimeout = 3 from 0.5 to 10 [s] "time allowed for a report to be acknowledged"
+  param signalAt = 1500 [m] "where the signal stands"
+  param trackLength = 3000 [m]
+  param braking = 0.7 [m/s2] "braking rate assumed when deciding where to brake"
+  param margin = 60 [m] "distance to stop short of the signal"
+  input position = 0 [m]
+  input speed = 0 [m/s]
+  inbox wayside
+  inbox office
+  outbox reports
+  timer statusWatch
+  timer reportTick
+  timer ackWatch
+  state knownAspect = Aspect.Stop
+  state stale = 1
+  state unacked = 0
+
+  output aspect = knownAspect
+  output statusStale = stale
+  output statusLeft = remaining(statusWatch) [s]
+  output missedAcks = unacked
+  output toSignal = mod(signalAt - position, trackLength) [m]
+  # Brake once the distance needed to stop reaches the signal.
+  let stopping = speed * speed / (2 * braking) + margin
+  output brake = knownAspect != Aspect.Clear and toSignal < stopping
+
+  on start then
+    start statusWatch for statusTimeout
+    start reportTick for reportInterval
+  end
+
+  on WaysideStatus from wayside as status then
+    if stale then
+      emit "wayside status restored", status.aspect
+    end
+    set knownAspect = status.aspect
+    set stale = 0
+    start statusWatch for statusTimeout
+  end
+
+  on timer statusWatch then
+    set knownAspect = Aspect.Stop
+    set stale = 1
+    emit "no wayside status in time: treating the signal as Stop"
+  end
+
+  on timer reportTick then
+    send PositionReport(train = train, position = position, speed = speed) to reports
+    start ackWatch for ackTimeout
+    start reportTick for reportInterval
+  end
+
+  on ReportAck from office then
+    cancel ackWatch
+    set unacked = 0
+  end
+
+  on timer ackWatch then
+    set unacked = unacked + 1
+    emit "position report not acknowledged", unacked
+  end
+end`,
+
+  `module BackOffice
+  about "Follows trains from their position reports and acknowledges each one after a short processing time."
+  category "Train control (example)"
+  param processing = 0.4 from 0 to 5 [s] "time taken to handle a report"
+  inbox reports
+  outbox replies
+  state lastPosition = 0 [m]
+  state seen = 0
+  output trainPosition = lastPosition [m]
+  output reportCount = seen
+  on PositionReport from reports as report then
+    set lastPosition = report.position
+    set seen = seen + 1
+    send ReportAck(train = report.train) to replies after processing
+  end
+end`,
+
+  `module Train
+  about "A train on a loop of track. It accelerates to line speed and brakes when told to."
+  category "Train control (example)"
+  input brake = 0 "1 to brake"
+  param lineSpeed = 20 from 5 to 40 [m/s]
+  param acceleration = 0.4 [m/s2]
+  param braking = 0.7 [m/s2]
+  param trackLength = 3000 [m]
+  state position = 0 [m]
+  state speed = 0 [m/s]
+  output moving = speed > 0.01
+  if brake then
+    rate speed = if speed > 0 then -braking else 0
+  else
+    rate speed = if speed < lineSpeed then acceleration else 0
+  end
+  rate position = speed
+  if speed < 0 then
+    next speed = 0
+  end
+  # Back to the start of the loop after a full lap.
+  if position >= trackLength then
+    next position = position + speed * dt - trackLength
+  end
+end`,
 ];

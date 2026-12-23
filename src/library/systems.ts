@@ -180,4 +180,50 @@ end`,
   phase "Attractor (x against z)": first.x as "x" vs first.z as "z"
   output gap = hypot(first.x - second.x, first.y - second.y, first.z - second.z)
 end`,
+
+  `system TrainControlWalkthrough
+  about "An illustrative train control exchange, not taken from any specification. A wayside unit broadcasts a signal's aspect, the onboard computer enforces it and reports its position to a back office, and timers catch messages that stop arriving. Raise the radio loss to watch the onboard fall back to Stop."
+  category "Train control (example)"
+  timestep 0.05
+  speed 4
+  window 120
+
+  param radioLoss = 0.05 from 0 to 1 "share of wayside status messages lost on the radio"
+  param radioDelay = 0.3 from 0 to 3 [s] "time a status message takes to reach the train"
+  param officeDelay = 0.8 from 0 to 5 [s] "one-way delay between train and back office"
+  param officeLoss = 0 from 0 to 1 "share of back office messages lost"
+
+  use SignalControl as signal
+  use WaysideUnit as wayside
+  use OnboardComputer as onboard
+  use Train as train
+  use BackOffice as office
+
+  connect train.position -> signal.trainPosition
+  connect signal.aspect -> wayside.aspect
+  connect wayside.radio -> onboard.wayside with delay = radioDelay, jitter = 0.2, loss = radioLoss
+  connect onboard.reports -> office.reports with delay = officeDelay, loss = officeLoss
+  connect office.replies -> onboard.office with delay = officeDelay, loss = officeLoss
+
+  connect train.position -> onboard.position
+  connect train.speed -> onboard.speed
+  connect onboard.brake -> train.brake
+
+  chart "Train speed": train.speed as "Speed"
+  chart "Signal aspect (0 Stop, 2 Clear)": signal.aspect as "Shown by the signal", onboard.aspect as "Known on board"
+  chart "Time left before status is treated as lost": onboard.statusLeft as "Status timer"
+  chart "Distance to the signal": onboard.toSignal as "To signal"
+end`,
+];
+
+/** Message and enum declarations used by the examples. One document, several definitions. */
+export const EXAMPLE_TYPES: string[] = [
+  `# Train control messages
+# Illustrative only: names and fields are placeholders, not taken from any specification.
+
+enum Aspect: Stop, Approach, Clear
+
+message WaysideStatus(device, aspect: Aspect) "Aspect of the signal a wayside unit watches"
+message PositionReport(train, position, speed) "Where a train is and how fast it is going"
+message ReportAck(train) "Back office confirms it received a position report"`,
 ];

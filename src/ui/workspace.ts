@@ -2,7 +2,7 @@
 // systems (editable, with a way back to the original) plus their own.
 
 import { instanceNameFor, parse, type Definition } from '../engine';
-import { BUILTIN_MODULES, EXAMPLE_SYSTEMS } from '../library';
+import { BUILTIN_MODULES, EXAMPLE_SYSTEMS, EXAMPLE_TYPES } from '../library';
 
 export interface Doc {
   id: string;
@@ -46,7 +46,7 @@ function nameOf(text: string): string | undefined {
 }
 
 function builtinDocs(): Doc[] {
-  return [...EXAMPLE_SYSTEMS, ...BUILTIN_MODULES].map((text) => ({ id: `builtin:${nameOf(text)}`, text: `${text}\n`, original: `${text}\n` }));
+  return [...EXAMPLE_SYSTEMS, ...BUILTIN_MODULES, ...EXAMPLE_TYPES].map((text) => ({ id: `builtin:${nameOf(text)}`, text: `${text}\n`, original: `${text}\n` }));
 }
 
 export function defaultWorkspace(): Workspace {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { buildSimulation, loadProgram } from '../src/engine';
-import { BUILTIN_MODULES } from '../src/library';
+import { BUILTIN_MODULES, EXAMPLE_TYPES } from '../src/library';
 
 /** Complete definitions shown in a Markdown file's code blocks. */
 function examples(path: string): string[] {
@@ -12,7 +12,7 @@ function examples(path: string): string[] {
 describe.each(['../README.md', '../docs/LANGUAGE.md'])('examples in %s', (path) => {
   const blocks = examples(path);
   // The document's own definitions come first, so they win over built-ins of the same name.
-  const program = loadProgram([...blocks, ...BUILTIN_MODULES].map((text, i) => ({ id: String(i), text })));
+  const program = loadProgram([...blocks, ...BUILTIN_MODULES, ...EXAMPLE_TYPES].map((text, i) => ({ id: String(i), text })));
 
   it('has examples that parse', () => {
     expect(blocks.length).toBeGreaterThan(0);

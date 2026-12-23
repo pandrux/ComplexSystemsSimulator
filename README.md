@@ -7,7 +7,7 @@ charts, a wiring diagram, adjustable parameters and an event log.
 There are two kinds of definition:
 
 - A **module** models one function of a system: its inputs, parameters, state,
-  outputs and behaviour. The app ships with 35 built-in modules (sources, math,
+  outputs and behaviour. The app ships with 43 built-in modules (sources, math,
   dynamics, control, stocks and flows, logic, populations, physics), all written
   in SimLang, and you can write your own.
 - A **system** pulls modules into one definition and wires them together. A

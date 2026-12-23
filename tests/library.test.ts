@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { buildSimulation, loadProgram } from '../src/engine';
-import { BUILTIN_MODULES, EXAMPLE_SYSTEMS, NEW_MODULE_TEMPLATE, NEW_SYSTEM_TEMPLATE } from '../src/library';
+import { BUILTIN_MODULES, EXAMPLE_SYSTEMS, EXAMPLE_TYPES, NEW_MODULE_TEMPLATE, NEW_SYSTEM_TEMPLATE } from '../src/library';
 
-const sources = [...BUILTIN_MODULES, ...EXAMPLE_SYSTEMS, NEW_MODULE_TEMPLATE('Custom'), NEW_SYSTEM_TEMPLATE('Fresh')];
+const sources = [...BUILTIN_MODULES, ...EXAMPLE_SYSTEMS, ...EXAMPLE_TYPES, NEW_MODULE_TEMPLATE('Custom'), NEW_SYSTEM_TEMPLATE('Fresh')];
 const program = loadProgram(sources.map((text, i) => ({ id: String(i), text })));
 
 function build(name: string) {
-  const result = buildSimulation(program.defs, name);
+  const result = buildSimulation(program.defs, name, program.broken);
   expect(result.diagnostics.map((d) => `${d.def} ${d.span.line}: ${d.message}`)).toEqual([]);
   return result.sim!;
 }
@@ -119,5 +119,50 @@ describe('example behaviour', () => {
     expect(sim.value('gap')).toBeLessThan(0.01);
     sim.advance(40);
     expect(sim.value('gap')).toBeGreaterThan(1);
+  });
+});
+
+describe('train control walkthrough', () => {
+  const run = (loss: number, until: number) => {
+    const sim = build('TrainControlWalkthrough');
+    sim.setTunable('radioLoss', loss);
+    let overran = false;
+    let stopped = false;
+    while (sim.time < until) {
+      sim.step();
+      const toSignal = sim.value('onboard.toSignal');
+      const speed = sim.value('train.speed');
+      // Passing the signal (distance wraps to a full lap) while it is known to be at Stop.
+      if (toSignal > 2990 && speed > 0.5 && sim.value('onboard.aspect') === 0) overran = true;
+      if (speed === 0 && sim.time > 60 && toSignal < 200) stopped = true;
+    }
+    return { sim, overran, stopped };
+  };
+
+  it('stops short of the signal at Stop and moves off when it clears', () => {
+    const { sim, overran, stopped } = run(0, 400);
+    expect(overran).toBe(false);
+    expect(stopped).toBe(true);
+    expect(sim.messages.every((m) => m.status === 'delivered' || m.status === 'in flight')).toBe(true);
+    expect(sim.events.some((e) => e.message.startsWith('no wayside status'))).toBe(false);
+    expect(sim.value('office.reportCount')).toBeGreaterThan(40);
+    expect(sim.value('onboard.missedAcks')).toBe(0);
+    expect(sim.lifelines).toEqual(['wayside', 'onboard', 'office']);
+  });
+
+  it('falls back to Stop when status messages stop arriving', () => {
+    const { sim } = run(1, 60);
+    expect(sim.value('onboard.aspect')).toBe(0);
+    expect(sim.value('onboard.statusStale')).toBe(1);
+    expect(sim.events.filter((e) => e.message.startsWith('no wayside status')).length).toBe(1);
+    expect(sim.events[0].time).toBeCloseTo(12, 6);
+  });
+
+  it('notices unacknowledged position reports', () => {
+    const sim = build('TrainControlWalkthrough');
+    sim.setTunable('officeLoss', 1);
+    sim.advance(40);
+    expect(sim.value('onboard.missedAcks')).toBeGreaterThanOrEqual(4);
+    expect(sim.events.some((e) => e.message === 'position report not acknowledged')).toBe(true);
   });
 });

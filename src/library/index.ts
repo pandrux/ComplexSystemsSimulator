@@ -1,7 +1,7 @@
 import { BUILTIN_MODULES } from './modules';
-import { EXAMPLE_SYSTEMS } from './systems';
+import { EXAMPLE_SYSTEMS, EXAMPLE_TYPES } from './systems';
 
-export { BUILTIN_MODULES, EXAMPLE_SYSTEMS };
+export { BUILTIN_MODULES, EXAMPLE_SYSTEMS, EXAMPLE_TYPES };
 
 /** Starting text for a new custom module. */
 export const NEW_MODULE_TEMPLATE = (name: string) => `module ${name}
