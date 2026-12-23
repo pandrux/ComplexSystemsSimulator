@@ -31,7 +31,7 @@ export interface Workspace {
 
 const STORAGE_KEY = 'complex-systems-simulator.workspace.v1';
 
-interface Stored {
+export interface Stored {
   user: { id: string; text: string }[];
   edited: Record<string, string>;
   openId?: string;
@@ -51,8 +51,15 @@ export function defaultWorkspace(): Workspace {
   return { docs, openId: 'builtin:TankLevelControl', activeId: 'builtin:TankLevelControl' };
 }
 
-export function loadWorkspace(): Workspace {
+/**
+ * Restores the user's work. `handedOver` is state passed across a page reload by
+ * the host (see main.tsx); otherwise the browser's own storage is used.
+ */
+export function loadWorkspace(handedOver?: unknown): Workspace {
   const ws = defaultWorkspace();
+  if (handedOver && typeof handedOver === 'object' && Array.isArray((handedOver as Stored).user)) {
+    return applyStored(ws, handedOver as Stored);
+  }
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return ws;
@@ -75,7 +82,8 @@ function applyStored(ws: Workspace, stored: Stored): Workspace {
   };
 }
 
-function toStored(ws: Workspace): Stored {
+/** Plain-data form of everything the user wrote or changed. */
+export function toStored(ws: Workspace): Stored {
   const edited: Record<string, string> = {};
   for (const d of ws.docs) if (d.original !== undefined && d.text !== d.original) edited[d.id] = d.text;
   return {

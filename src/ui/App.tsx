@@ -8,7 +8,7 @@ import { Runner } from './runner';
 import { SimPanel, type BuildProblem } from './SimPanel';
 import { getThemeMode, isDark, restoreThemeMode, setThemeMode, useThemeVersion } from './theme';
 import {
-  describe, exportWorkspace, importWorkspace, insertUse, loadWorkspace, newDocId, saveWorkspace, uniqueName,
+  describe, exportWorkspace, importWorkspace, insertUse, loadWorkspace, newDocId, saveWorkspace, toStored, uniqueName,
   type Doc, type Workspace,
 } from './workspace';
 
@@ -20,8 +20,18 @@ type DialogKind = null | 'guide' | 'share' | { create: 'module' | 'system' } | {
 const COMPILE_DELAY_MS = 180;
 const reducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
 
-export function App() {
-  const [ws, setWs] = useState<Workspace>(loadWorkspace);
+interface AppProps {
+  /** Work handed over by the host across a reload, if any. */
+  handedOver?: unknown;
+  /** Lets the host ask for the current work before it reloads the page. */
+  onSnapshot?: (get: () => unknown) => void;
+}
+
+export function App({ handedOver, onSnapshot }: AppProps) {
+  const [ws, setWs] = useState<Workspace>(() => loadWorkspace(handedOver));
+  const latest = useRef(ws);
+  latest.current = ws;
+  useEffect(() => onSnapshot?.(() => toStored(latest.current)), [onSnapshot]);
   const [compiled, setCompiled] = useState<Doc[]>(ws.docs);
   const [runner] = useState(() => new Runner());
   const [buildDiagnostics, setBuildDiagnostics] = useState<Diagnostic[]>([]);

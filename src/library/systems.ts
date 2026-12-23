@@ -33,14 +33,14 @@ end`,
   method rk4
   speed 4
 
-  use Prey as rabbits
-  use Predator as foxes
+  use Prey as rabbits with initial = 6
+  use Predator as foxes with initial = 2
 
   connect foxes.population -> rabbits.predators
   connect rabbits.population -> foxes.prey
 
   chart "Populations": rabbits.population as "Rabbits", foxes.population as "Foxes"
-  phase "Foxes against rabbits": rabbits.population vs foxes.population
+  phase "Foxes against rabbits": rabbits.population as "Rabbits" vs foxes.population as "Foxes"
 end`,
 
   `system City
@@ -177,7 +177,7 @@ end`,
 
   chart "x of both copies": first.x as "First", second.x as "Second"
   chart "Gap between the copies": gap as "Distance"
-  phase "Attractor (x against z)": first.x vs first.z
+  phase "Attractor (x against z)": first.x as "x" vs first.z as "z"
   output gap = hypot(first.x - second.x, first.y - second.y, first.z - second.z)
 end`,
 ];
