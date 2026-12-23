@@ -140,7 +140,7 @@ end
 | `method euler` or `method rk4` | Integration method for `rate`, `integral` and `smooth`. | euler |
 | `speed 5` | Simulated time units per real second. | 1 |
 | `seed 7` | Seed for `random` and `normal`. The same seed gives the same run. | 1 |
-| `window 120` | Span of simulated time the charts show. | 30 x speed |
+| `window 120` | Span of simulated time the charts show. | the stop time if set, else 30 x speed |
 | `stop at 600` | Simulated time at which the run ends. | never |
 
 Settings apply to the system being run; those of a system used inside another
